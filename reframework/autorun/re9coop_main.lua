@@ -50,7 +50,7 @@ local cfg = {
     box_sync = true,          -- one item box for both players
     save_with_host = true,    -- the guest's game autosaves whenever the host's game saves
     revive = true,            -- a lethal hit downs you while your partner is with you; they get you up
-    pickups_for_both = false, -- ammo, healing and crafting items too: each player picks up their own
+    pickups_for_both = true,  -- ammo, healing, crafting items and enemy drops: each player picks up their own copy
     recipe_sync = true,       -- a crafting recipe one player unlocks is unlocked for both
     respawn_at_partner = true, -- down and not got up in time: you come to next to your partner
     skip_together = true,     -- a cutscene one player skips is skipped for the other too
@@ -1546,6 +1546,9 @@ local function take_over(id)
     local pup = foes.puppets[id]
     local st = foes.states[id]
     local e = foes.index[id]
+    -- handed to us already dead in the owner's game: it must die here, not get its AI back and hunt us
+    -- (the states entry with F_DEAD is dropped below, so the kill goes through peer_dead)
+    if st and (st.flags or 0) & F_DEAD ~= 0 then foes.peer_dead[id] = true end
     if e and st and st.hp then
         local hp = e.ctx:call("get_HitPoint")
         local cur = hp and hp:call("get_CurrentHitPoint") or 0
@@ -1799,7 +1802,19 @@ local function arbitrate(t_now)
     local seen = {}
     local function decide(id, pos, dead, kind, here)
         seen[id] = true
-        local dead_flag = dead or foes.dead[id]
+        -- dead in a partner's game (its stream, its presence report or its dead list) counts as dead
+        -- here too: judged by our own copy alone, the enemy a guest had just killed was handed to us
+        -- (we were nearer) and its AI came back here, so it went on attacking the host
+        local st_r = foes.states[id]
+        local dead_remote = foes.peer_dead[id] == true or (st_r ~= nil and (st_r.flags or 0) & F_DEAD ~= 0)
+        if not dead_remote then
+            for _, pm in pairs(foes.presence) do
+                local pr = pm[id]
+                if pr and pr.dead and t_now - pr.t < 1.5 then dead_remote = true break end
+            end
+        end
+        if dead_remote and not dead then foes.peer_dead[id] = true end
+        local dead_flag = dead or foes.dead[id] or dead_remote
         local cur_id = foes.assigned[id]
         if cur_id == nil and foes.owner[id] == true then cur_id = "HOST" end
         local cands = { { id = "HOST", dist = (pos - my):length(), here = here, down = me_down } }
@@ -1810,7 +1825,9 @@ local function arbitrate(t_now)
             cands[#cands + 1] = { id = pp.id, dist = (epos - pp.pos):length(), here = there, down = pp.down }
         end
         local want_id
-        if dead_flag and here then
+        -- dead here by our own hand: ours. Dead in a partner's game: its killer keeps it (the
+        -- multi decision keeps a dead enemy's owner) and our copy dies through peer_dead
+        if dead_flag and here and not dead_remote then
             want_id = "HOST"
         else
             want_id = foes.owner_decision_multi(cur_id, dead_flag == true, foes.bosses[kind] == true, cands)
@@ -1903,7 +1920,11 @@ enemy_recv = function(from, data, t_now)
         if s.id ~= foes.test.src then return end
         s.id = foes.test.dst
     elseif foes.owner[s.id] == true then
-        return -- ours (a handover is in flight); the arbiter's word stands
+        -- ours (a handover is in flight); the arbiter's word stands. But dead in the sender's game: the
+        -- arbiter gave it to us before it knew, and dropping this left our copy up and hunting us while
+        -- the partner saw it dead. It dies here too (the peer_dead kill in enemies_tick).
+        if s.flags & F_DEAD ~= 0 then foes.peer_dead[s.id] = true end
+        return
     end
     if foes.owner[s.id] == nil then foes.owner[s.id] = false end
     local st = foes.states[s.id]
@@ -2382,6 +2403,26 @@ world_reset = function()
     world.doors, world.door_ids, world.items, world.item_ids, world.taken = {}, {}, {}, {}, {}
     world.pending_taken = {}
     world.index_t, world.applied_at, world.sent_at, world.out = 0, {}, {}, {}
+    -- door angle state from the scene we left: a drive or a "mine" mark kept across a load screen
+    -- moved (or froze) the same door in the next visit; init_key cleared so the host sends again
+    world.mine_at = {}
+    if world.angle then
+        local A = world.angle
+        A.last, A.moving, A.sent_at, A.drive, A.pending, A.driven_at = {}, {}, {}, {}, {}, {}
+        A.init_key, A.next = nil, 0
+    end
+end
+
+-- the host's game is the one door angles agree on: its initial sync and, when both players move a
+-- door at once, its angle win (each side kept its own and the doors stayed different, or flapped)
+world.door_host = function()
+    if loopback then return true end
+    local st = session.status
+    return st ~= nil and st.is_host == true
+end
+world.door_from_host = function(from)
+    local st = session.status
+    return st ~= nil and st.owner ~= nil and st.owner ~= "" and from == st.owner
 end
 
 local function scene_components(type_obj)
@@ -2474,6 +2515,11 @@ sdk.hook(M_DOOR_FORCE, function(args)
     if id == nil then return end
     local info = sdk.to_managed_object(args[3])
     if info == nil or (info:get_field("ActionType") or 0) ~= 0 then return end
+    -- the partner's angles are turning this door into our player just now: that contact is the door
+    -- hitting us, not us pushing it. Counted as ours it dropped the partner's drive and both games sent
+    -- their own angles (the door swung back and forth, or opened by itself for one of them)
+    local dv = world.angle and world.angle.drive[id]
+    if dv and (not dv.final or now() - dv.t < 0.5) then return end
     world.mine_at = world.mine_at or {}
     world.mine_at[id] = now()
 end, nil)
@@ -2496,7 +2542,9 @@ end
 
 -- the angles of the doors moving here, and the partner's we turn our copies to
 world.angle = { last = {}, moving = {}, sent_at = {}, drive = {}, pending = {}, next = 0, late_t = nil }
-local DOOR_SEND_HZ, DOOR_DEG_PER_S = 15, 360
+-- 30 Hz / 720 deg/s: at 15 Hz and 360 deg/s a kicked or sprinted-through door trailed the partner by
+-- a few hundred ms and moved in steps
+local DOOR_SEND_HZ, DOOR_DEG_PER_S = 30, 720
 world.angle_scan = function(t_now)
     local A = world.angle
     if t_now < A.next then return end
@@ -2509,6 +2557,9 @@ world.angle_scan = function(t_now)
     local pkey = (#ready_peers > 0 and next(world.doors) ~= nil) and (me.chapter .. "|" .. table.concat(ready_peers, ",")) or nil
     local sync_init = pkey ~= nil and pkey ~= A.init_key
     if sync_init then A.init_key = pkey end
+    -- only the host's doors are sent at a (re)join: a guest just out of a load screen has the doors as
+    -- its load left them (open in its save, say) and sending those opened the host's doors by themselves
+    if sync_init and not world.door_host() then sync_init = false end
     for id, d in pairs(world.doors) do
         local okb, blk = pcall(function()
             if d:call("get_IsActionTypeLock") == true or d:get_field("_IsOperateBlock") == true then return true end
@@ -2535,10 +2586,14 @@ world.angle_scan = function(t_now)
     end
 end
 
-world.angle_ctrl = function(data)
+world.angle_ctrl = function(data, from)
     local _, chapter, id, a, final = string.unpack("<Bs1s1fB", data)
     if chapter ~= me.chapter then return end
-    if now() - ((world.mine_at or {})[id] or -10) < 1.5 then return end -- ours just now
+    if now() - ((world.mine_at or {})[id] or -10) < 1.5 then -- ours just now
+        -- both moving it: the host's angle wins (a guest lets go of it), the host keeps its own
+        if not world.door_from_host(from) or world.door_host() then return end
+        world.mine_at[id] = nil
+    end
     if world.doors[id] == nil and now() - (world.forced_t or -10) > 1 then
         world.forced_t = now()
         refresh_world(now(), true)
@@ -2641,7 +2696,7 @@ world_ctrl = function(from, kind, data)
     if not world_shared() then return end
     refresh_world(now())
     if kind == MSG.DOOR_ANGLE then
-        world.angle_ctrl(data)
+        world.angle_ctrl(data, from)
     elseif kind == MSG.GIM_JOINT then
         if ext.joint_ctrl then ext.joint_ctrl(data) end
     elseif kind == MSG_DOOR then
