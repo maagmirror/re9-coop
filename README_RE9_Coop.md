@@ -1,5 +1,18 @@
 # RE9 Co-op (Online) — v0.17.2
 
+> ## ⚠️ Versión modificada / Modified version
+>
+> **ES:** Esto es una **modificación no oficial** del mod **RE9 Co-op (Online) v0.17.2**, cuyo autor original es **haisuts** ([GitHub](https://github.com/haisuts/re9-coop-online) · [Nexus Mods #3351](https://www.nexusmods.com/residentevilrequiem/mods/3351)). Todo el crédito del mod original es de su autor. Los cambios de esta versión no son del autor original: no le reportes a él los problemas de esta versión.
+>
+> **EN:** This is an **unofficial modification** of **RE9 Co-op (Online) v0.17.2** by **haisuts** ([GitHub](https://github.com/haisuts/re9-coop-online) · [Nexus Mods #3351](https://www.nexusmods.com/residentevilrequiem/mods/3351)). All credit for the original mod goes to its author. The changes below are not theirs: please don't report issues with this version to the original author.
+>
+> **Cambios respecto al original / Changes from the original** (`reframework/autorun/re9coop_main.lua`):
+> - **Puertas / Doors:** solo el host manda el estado inicial de las puertas (antes se abrían solas al volver de una carga); un choque con una puerta que mueve el compañero ya no se toma como empuje propio (puertas que iban y venían); si ambos mueven la misma puerta gana el host; envío a 30 Hz y giro hasta 720°/s (menos lag); el estado de puertas se limpia en cada carga.
+> - **Enemigos / Enemies:** un enemigo que el compañero ya mató no se reasigna al otro jugador ni recupera su IA (seguía vivo y atacando en un solo juego); un aviso de muerte ya no se ignora durante un cambio de dueño.
+> - **Loot:** por defecto cada jugador tiene su propia copia de munición, curas, materiales y drops de enemigos (`pickups_for_both = true`); el enemigo sigue siendo uno solo para ambos.
+>
+> Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
+
 Online co-op mod (up to **4 players**) for **Resident Evil Requiem** (Steam) using Steam lobbies and Steam's peer-to-peer relay (`ISteamNetworkingMessages`). No port forwarding or VPN required.
 Also playable **without Steam's lobbies** over a LAN or a virtual LAN such as **Radmin VPN** (direct connection by IP).
 
