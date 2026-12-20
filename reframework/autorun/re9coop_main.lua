@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod1" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod5" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -63,6 +63,9 @@ local cfg = {
     last_was_host = false,
     last_t = 0,
     char_pref = "auto",       -- character selection: "auto" (chapter story), "cp_A000" (Leon), "cp_A100" (Grace)
+    debug_log = true,         -- (modified build) write reframework/data/re9coop_debug.log (doors, enemies)
+    char_swap = false,        -- (modified build) allow the Leon / Grace swap at all: it switches on whole other
+                              -- chapters in the running scene and builds the player's units by hand (crash risk)
     perspective = "auto",     -- control mode: "auto" (game default), "fps" (first person), "tps" (third person)
     partner_hud = true,       -- top-right partner card (character, HP, status)
     title_coop_menu = true,   -- "Co-op" entry and 3D lobby on the title screen
@@ -858,10 +861,9 @@ function Puppet:set_weapon_bones(s)
         pj:call("set_LocalPosition", s.wpj)
     end
     if self.wj_mesh ~= self.weapon_mesh then
-        for i in pairs(self.wj_set or {}) do
-            local j, r = self.wj and self.wj[i], self.wj_rest and self.wj_rest[i]
-            if j and r then pcall(j.call, j, "set_LocalPosition", r[1]) pcall(j.call, j, "set_LocalRotation", r[2]) end
-        end
+        -- (modified build) the old mesh's joints are gone with it (setMesh rebuilt them, or the weapon was
+        -- made again): forgotten, nothing written into them
+        self.wj, self.wj_rest, self.wj_set = nil, nil, nil
         local js = elements(self.weapon:call("get_Transform"):call("get_Joints")) or {}
         if #js == 0 then
             -- the mesh is still loading; one that hasn't in 2 s never will: the weapon is made again
@@ -1035,6 +1037,24 @@ local ext = { jobs = {} }
 ext.later = function(fn)
     if #ext.jobs < 1024 then ext.jobs[#ext.jobs + 1] = fn end
 end
+
+-- (modified build) diagnostic log: what the door and enemy sync did and why, the last 600 lines, written
+-- to reframework/data/re9coop_debug.log every 5 s (cfg.debug_log). Send it along with a bug report.
+ext.dbg_lines, ext.dbg_flush_t = {}, 0
+ext.dbg = function(fmt, ...)
+    if not cfg.debug_log then return end
+    local ok, msg = pcall(string.format, fmt, ...)
+    local l = ext.dbg_lines
+    l[#l + 1] = string.format("%.2f %s %s", os.clock(), me.chapter or "", ok and msg or fmt)
+    if #l > 800 then table.move(l, #l - 599, #l, 1) for i = #l, 601, -1 do l[i] = nil end end
+end
+ext.dbg_flush = function()
+    if not cfg.debug_log or os.clock() < ext.dbg_flush_t then return end
+    ext.dbg_flush_t = os.clock() + 5
+    if #ext.dbg_lines == 0 then return end
+    pcall(fs.write, "re9coop_debug.log", table.concat(ext.dbg_lines, "\n") .. "\n")
+end
+re.on_frame(function() pcall(ext.dbg_flush) end)
 local loopback = false
 local stats = { tx = 0, rx = 0, tx_bytes = 0, rx_bytes = 0, rate_t = 0, tx_kbps = 0, rx_kbps = 0 }
 
@@ -1097,11 +1117,28 @@ end, nil)
 -- partner's copy as the source object, the way the game starts our own: the trigger's joint (a foot, a
 -- hand) is found on the copy's skeleton and the container picks the floor material and our status
 -- switches itself. A character other than ours may have triggers we don't know: those are silent.
+-- (modified build) the partner's sounds (body, gun) aren't played here when their character is more than
+-- SOUND_FAR m from ours: far ahead, their shots and steps were heard as if they were close
+me.SOUND_FAR = 40.0
+me.partner_far = function(pup)
+    local ok, d = pcall(function()
+        local a = pup.root:call("get_Transform"):call("get_Position")
+        local b = me.go:call("get_Transform"):call("get_Position")
+        return (a - b):length()
+    end)
+    return ok and type(d) == "number" and d > me.SOUND_FAR
+end
+
 me.play_body_sound = function(p, id)
     local pup = p.puppet
     if not cfg.body_sounds or pup == nil or pup.state ~= "ready" or not pup.visible or me.player_sc == nil then return end
+    if me.partner_far(pup) then return end
+    -- (modified build) played at the copy's place, not attached to the copy's GameObject: attached, a sound
+    -- still playing when the copy was destroyed (a load, the partner leaving, a new look) followed a freed object
+    local okp, pos = pcall(function() return pup.root:call("get_Transform"):call("get_Position") end)
+    if not okp or pos == nil then return end
     fx_replaying = true
-    pcall(M_SND_FULL.call, M_SND_FULL, me.player_sc, id, pup.root, nil, 0xFFFFFFFF, false, 0, 1, nil, nil, nil, nil)
+    pcall(M_SND_AT.call, M_SND_AT, me.player_sc, id, pos, nil, 0xFFFFFFFF, 1, nil, nil, nil, nil)
     fx_replaying = false
 end
 
@@ -1113,6 +1150,7 @@ local function play_partner_sound(p, id)
     local sc = me.weapon_sc or me.player_sc
     local pos = pup:hand_position()
     if sc == nil or pos == nil then return end
+    if me.partner_far(pup) then return end
     fx_replaying = true
     pcall(M_SND_AT.call, M_SND_AT, sc, id, pos, nil, 0xFFFFFFFF, 1, nil, nil, nil, nil)
     fx_replaying = false
@@ -1130,6 +1168,9 @@ on_player_lost = function()
     if gimmick_reset then gimmick_reset() end
     if story_reset then story_reset() end
     if ext.box_reset then ext.box_reset() end
+    -- (modified build) the other caches of scene objects too: held through the unload, they were used
+    -- on objects the game had freed (stale joints, NPC contexts, triggers, the ground controller)
+    if ext.scene_caches_reset then pcall(ext.scene_caches_reset) end
 end
 
 local function send_ctrl(data, to)
@@ -1391,6 +1432,9 @@ local foes = {
     bosses = { cp_B700 = true, cp_C100 = true, cp_B800 = true, cp_C510 = true, cp_C900 = true, cp_D100 = true, cp_D110 = true,
         cp_B052 = true, cp_C610 = true },
     stats = { sent = 0, puppets = 0, owned = 0, dmg_sent = 0, dmg_applied = 0, handovers = 0 },
+    -- (modified build) a partner's enemy gets a copy here only within FAR_IN m of our player and loses it
+    -- past FAR_OUT m (see enemies_tick)
+    FAR_IN = 35.0, FAR_OUT = 45.0,
     -- one-PC test (dev bridge only): with the self test on, enemy `src` (ours) is sent through the
     -- loopback and what arrives drives enemy `dst` (theirs), so dst copies src 150 ms late; hits on dst
     -- land on src. { src = id, dst = id, offset = Vector3f? }
@@ -1469,8 +1513,10 @@ local function set_ai(upd, go, on)
         if ok and d then pcall(d.call, d, "set_IsEnable", on) end
     end
     if not on then pcall(upd.call, upd, "set_DoorCandidate", nil) end
+    -- (modified build) the out-of-area driver stays on: off, the game could no longer put a copy to sleep
+    -- when its area unloaded here, and the copy went on updating there (c0000005 in the game's update)
     local oa = go:call("getComponent(System.Type)", TYPE_OUT_OF_AREA)
-    if oa then oa:call("set_IsEnable", on) end
+    if oa and on then oa:call("set_IsEnable", true) end
 end
 
 local function release_puppet(id, restore_ai)
@@ -1496,13 +1542,23 @@ end
 -- Only after the spawn has completed with its AI on: turning AI off earlier leaves it asleep.
 -- wake: the owner's copy is up. A boss spawns asleep and waits for its entrance; when the owner's
 -- game has it up and ours doesn't yet (its story a step behind), ours is woken and becomes a puppet.
+-- (modified build) the owner's enemy is within FAR_IN m of our player
+foes.near_me = function(id, dist)
+    local st = foes.states[id]
+    local s = st and st.snaps and st.snaps[#st.snaps]
+    local ok, my = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
+    if not (ok and my and s and s.pos) then return false end
+    return (s.pos - my):length() < (dist or foes.FAR_IN)
+end
+
 local function puppetize(id, e, wake)
     local ctl = spawn_control(e)
     local go = ctl and ctl:call("getSpawnInstance")
     if go == nil or not ctl:call("get_HasCompletedSpawn") then return end
     if not go:call("get_UpdateSelf") then
         pcall(go.call, go, "set_DrawSelf", false)
-        if wake then go:call("set_UpdateSelf", true) end
+        -- (modified build) woken only near our player (its area loaded here); far, it waits asleep
+        if wake and foes.near_me(id) then go:call("set_UpdateSelf", true) end
         return
     end
     local upd = e.ctx:call("get_CharacterUpdaterBase")
@@ -1575,13 +1631,14 @@ end
 local function enemy_joints(go, kind)
     local a = go:get_address()
     local j = foes.joints[a]
-    if j then return j end
+    -- (modified build) kept 2 s at most: a freed enemy's address reused by a new one handed back its old joints
+    if j and now() < (j.t or 0) then return j end
     local js = go:call("get_Transform"):call("get_Joints")
     local list = js and elements(js)
     if list == nil then return nil end
     -- the joint count travels as a byte; big creatures send their first 255 (the body, not the fingers)
     if #list > 255 then list = { table.unpack(list, 1, 255) } end
-    j = { list = list, names = {}, kind = kind }
+    j = { list = list, names = {}, kind = kind, t = now() + 2 }
     for i, x in ipairs(j.list) do
         j.names[i] = x:call("get_Name")
         if j.names[i] == "Hip" then j.hip = x end
@@ -1837,6 +1894,7 @@ local function arbitrate(t_now)
             want_id = foes.owner_decision_multi(cur_id, dead_flag == true, foes.bosses[kind] == true, cands)
         end
         if want_id ~= cur_id then
+            ext.dbg("enemy %s %s owner %s -> %s%s", id:sub(1, 8), tostring(kind), tostring(cur_id), tostring(want_id), dead_flag and " (dead)" or "")
             foes.assigned[id] = want_id
             set_owner(id, want_id == "HOST")
             for pid, ch in pairs(per_peer) do
@@ -2031,30 +2089,14 @@ local function guard_suspend(args)
     local id = foes.ctl_owner[sdk.to_int64(args[2])]
     local st = id and foes.states[id]
     local grace = st and foes.bosses[st.kind] and 5.0 or 1.5
-    if st and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace then
+    -- (modified build) only a copy near us is kept up: farther, the game's own suspend (an area going off) goes through
+    if st and not st.far and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace and foes.near_me(id, 15) then
         return sdk.PreHookResult.SKIP_ORIGINAL
     end
 end
 local T_SPAWN_BASE = sdk.find_type_definition("app.CharacterSpawnParamBase")
 sdk.hook(T_SPAWN_BASE:get_method("requestSuspend()"), guard_suspend, nil)
 sdk.hook(T_SPAWN_BASE:get_method("requestSuspend(app.ContextID)"), guard_suspend, nil)
-
--- Crash guard (modified build). Both games crashed (c0000005) in LockOnTargetDriver.onUpdateScanPhase ->
--- updateIgnorePlayerThrowingTargetFlags -> BitArrayApp.isTrue on a null array (RCX 0x140), in an area
--- with a screamer, and 15 s after the partner left (their character taken away). That update only
--- marks players being thrown as targets to ignore; skipped, an enemy may still pick a player in a throw
--- as its target. Untested guess: if crashes go on, the log's call stack will show where.
-do
-    local td = sdk.find_type_definition("app.LockOnTargetDriver")
-    local n = 0
-    for _, m in ipairs(td and td:get_methods() or {}) do
-        if m:get_name() == "updateIgnorePlayerThrowingTargetFlags" then
-            sdk.hook(m, function() return sdk.PreHookResult.SKIP_ORIGINAL end, nil)
-            n = n + 1
-        end
-    end
-    ext.lockon_guard_hooks = n
-end
 
 local function sample(snaps, rt)
     local a, b = snaps[#snaps], snaps[#snaps]
@@ -2087,10 +2129,8 @@ foes.kill_step = function(id, e, tries)
         go = okg and g or nil
         if go == nil then return tries, false end
     end
-    if not go:call("get_UpdateSelf") then
-        go:call("set_UpdateSelf", true)
-        return tries, false
-    end
+    -- (modified build) asleep here (its area off): it dies once this game wakes it, not forced awake
+    if not go:call("get_UpdateSelf") then return tries, false end
     tries = tries + 1
     if foes.puppets[id] then release_puppet(id, true) end
     -- what it drops comes from the owner's game (see "enemy drops")
@@ -2120,9 +2160,26 @@ local function enemies_tick(t_now)
     refresh_index(t_now)
     local cm = character_manager()
     local rt = peer_render_time(t_now)
+    local ok_my, my_pos = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
+    if not ok_my then my_pos = nil end
     for id, st in pairs(foes.states) do
         local e = foes.index[id]
-        local fresh = t_now - st.last < 1.0 and st.chapter == me.chapter
+        -- (modified build) a partner's enemy far from our player has no copy here: the partner ahead
+        -- made ours spawn and keep updating enemies in areas this game hadn't loaded (both games crashed
+        -- in the update, c0000005 on a null array) and we heard their screams and groans from afar.
+        -- Hysteresis: a copy is made under FAR_IN m, put away past FAR_OUT m. Bosses keep their copy.
+        local s_last = st.snaps and st.snaps[#st.snaps]
+        if my_pos and s_last and s_last.pos and not foes.bosses[st.kind or ""] then
+            local d = (s_last.pos - my_pos):length()
+            if st.far then
+                if d < foes.FAR_IN then st.far = false end
+            elseif d > foes.FAR_OUT then
+                st.far = true
+            end
+        else
+            st.far = false
+        end
+        local fresh = t_now - st.last < 1.0 and st.chapter == me.chapter and not st.far
         -- the owner's enemy died: ours dies too (its AI back, lethal damage the game's own way), so
         -- this game counts it as dead and plays the death itself. An outright kill: a plain lethal
         -- hit left zombies lying there "alive" (groaning, getting up later). A boss: a plain one first
@@ -2133,6 +2190,7 @@ local function enemies_tick(t_now)
         if e and foes.owner[id] == false and st.flags & F_DEAD ~= 0 and not st.killed and t_now >= (st.kill_t or 0) then
             st.kill_t = t_now + 0.5
             st.kill_tries, st.killed = foes.kill_step(id, e, st.kill_tries or 0)
+            ext.dbg("enemy %s %s dead at partner: kill try %d -> %s", id:sub(1, 8), e.kind or "?", st.kill_tries or 0, st.killed and "dead here" or "not yet")
         end
         if e and foes.owner[id] == false and not st.killed then
             local pup = foes.puppets[id]
@@ -2156,7 +2214,7 @@ local function enemies_tick(t_now)
             elseif not fresh and (pup or spawned) and not (st.flags & F_DEAD ~= 0 and ext.cutscene_near()) then
                 local ctl = spawn_control(e)
                 if ctl then ctl_request(ctl, st.flags & F_DEAD ~= 0 and "requestKill" or "requestSuspend") end
-                release_puppet(id, false)
+                release_puppet(id, ctl == nil) -- (modified build) not put away: its AI back, not left a husk
             end
         end
         if t_now - st.last > 10 then foes.states[id] = nil end
@@ -2167,6 +2225,9 @@ local function enemies_tick(t_now)
         if e and not foes.peer_killed[id] and t_now >= (foes.peer_kill_t[id] or 0) then
             foes.peer_kill_t[id] = t_now + 0.5
             local tries, done = foes.kill_step(id, e, foes.peer_kill_tries[id] or 0)
+            if tries ~= (foes.peer_kill_tries[id] or 0) or done then
+                ext.dbg("enemy %s %s on partner's dead list: kill try %d -> %s", id:sub(1, 8), e.kind or "?", tries, done and "dead here" or "not yet")
+            end
             foes.peer_kill_tries[id] = tries
             if done then foes.peer_killed[id] = true end
         end
@@ -2178,7 +2239,7 @@ local function enemies_tick(t_now)
             if foes.owner[id] == nil and foes.test == nil then foes.owner[id] = true end
             local st = foes.states[id]
             if foes.owner[id] == false and not e.ctx:call("get_IsDead") and not foes.peer_dead[id]
-                and not (st and st.flags & F_DEAD ~= 0) then
+                and not (st and st.flags & F_DEAD ~= 0) and not (st and st.far) then -- (far: put away above)
                 local boss = foes.bosses[e.kind] == true
                 if foes.puppets[id] == nil then
                     puppetize(id, e, st ~= nil and t_now - st.last < (boss and 2.5 or 1.2) and st.flags & F_SPAWNED ~= 0)
@@ -2189,7 +2250,7 @@ local function enemies_tick(t_now)
                     if t_now - e.orphan_since > orphan_limit then
                         local ctl = spawn_control(e)
                         if ctl then ctl_request(ctl, "requestSuspend") end
-                        release_puppet(id, false)
+                        release_puppet(id, ctl == nil)
                         e.orphan_since = t_now + 3
                     end
                 else
@@ -2205,7 +2266,9 @@ local function enemies_tick(t_now)
         local boss = foes.bosses[pup.kind] == true
         local has = st ~= nil and #st.snaps > 0 and t_now - st.last < (boss and 2.5 or 1.2)
         local go = pup.go
-        if not go:call("get_UpdateSelf") then go:call("set_UpdateSelf", true) end
+        -- (modified build) a copy the game put to sleep (its area off here) stays asleep: forced awake and
+        -- warped, it updated in an area this game hadn't loaded (both games crashed)
+        if not go:call("get_UpdateSelf") then has = false end
         if go:call("get_DrawSelf") ~= has then go:call("set_DrawSelf", has) end
         if has and cm then
             local rt_p = peer_render_time(t_now, st.owner_id)
@@ -2616,17 +2679,22 @@ end
 
 world.angle_ctrl = function(data, from)
     local _, chapter, id, a, final = string.unpack("<Bs1s1fB", data)
-    if chapter ~= me.chapter then return end
+    if chapter ~= me.chapter then ext.dbg("door %s angle %.1f dropped: partner in %s", id:sub(1, 8), a, chapter) return end
     if now() - ((world.mine_at or {})[id] or -10) < 1.5 then -- ours just now
         -- both moving it: the host's angle wins (a guest lets go of it), the host keeps its own
-        if not world.door_from_host(from) or world.door_host() then return end
+        if not world.door_from_host(from) or world.door_host() then
+            ext.dbg("door %s angle %.1f dropped: ours (we moved it %.2f s ago)", id:sub(1, 8), a, now() - world.mine_at[id])
+            return
+        end
         world.mine_at[id] = nil
     end
+    if final == 1 then ext.dbg("door %s final angle %.1f from partner", id:sub(1, 8), a) end
     if world.doors[id] == nil and now() - (world.forced_t or -10) > 1 then
         world.forced_t = now()
         refresh_world(now(), true)
     end
     if world.doors[id] == nil then
+        ext.dbg("door %s angle %.1f waits: no such door loaded here", id:sub(1, 8), a)
         world.angle.pending[id] = { chapter = chapter, target = a, t = now(), final = final == 1 }
         return
     end
@@ -2661,6 +2729,9 @@ re.on_application_entry("LateUpdateBehavior", function()
             if dv.npc then max_hold = 600.0 end
         end
         if not ok or type(cur) ~= "number" or (ok_busy and busy) or quiet > max_hold or t - ((world.mine_at or {})[id] or -10) < 1.5 then
+            ext.dbg("door %s drive ended at %.1f (target %.1f): %s", id:sub(1, 8), type(cur) == "number" and cur or -1, dv.target,
+                not ok and "door gone" or (ok_busy and busy) and "door busy (locked / interact / first touch / operate block)"
+                or quiet > max_hold and string.format("no word for %.1f s", quiet) or "we moved it")
             -- locked behind the NPC (the host's game shuts Gm08_023 and locks it once the nurse is
             -- through; a locked door's angle isn't sent, so ours stayed open): shut it here too
             if dv.npc and ok_busy and busy and pcall(function() return d:call("get_IsActionTypeLock") == true end)
@@ -2734,6 +2805,7 @@ world_ctrl = function(from, kind, data)
         -- a door we're pushing ourselves just now: ours (two pushes fighting held it half open)
         if now() - ((world.mine_at or {})[id] or -10) < 1.5 then return end
         local info = sdk.create_instance(T_DOOR_REQUEST)
+        if info then info = info:add_ref() end -- (modified build) the door may keep the request
         if info == nil then return end
         info:set_field("ActionType", action)
         info:set_field("Force", force)
@@ -2824,6 +2896,7 @@ local T_DBL = sdk.typeof("app.GmDoubleDoorV3")
 local T_REQ = "app.GmDoorV3.RequestInfo"
 local M_FORCE = sdk.find_type_definition("app.GmDoorV3"):get_method("addForce(app.GmDoorV3.RequestInfo)")
 local npc_cache = { t = 0, chap = "", list = {}, req = nil, dbl = {} }
+ext.npc_cache = npc_cache
 
 local function double_door_locked(dgo)
     local cur = dgo
@@ -3831,7 +3904,8 @@ local function trigger_index(t_now, force)
     elseif ti.chapter == me.chapter and t_now < ti.t then
         return ti
     end
-    ti.t, ti.chapter, ti.by_addr, ti.by_key = t_now + 30, me.chapter, {}, {}
+    -- (modified build) 5 s, was 30: an area streamed out meanwhile left triggers the game had freed in it
+    ti.t, ti.chapter, ti.by_addr, ti.by_key = t_now + 5, me.chapter, {}, {}
     ti.names = ti.names or {} -- every name replayed so far (a miss on one of these rebuilds the index)
     -- the triggers on `go` (every holder on it) whose names pass `want`
     local function add(go, want, ctx_id, interaction)
@@ -4089,6 +4163,9 @@ gimmick_reset = function()
 end
 
 gimmicks_late = function(t_now)
+    -- (modified build) not in the first moments after a load: the gimmicks are still being set up there
+    -- (context IDs all zeros) and store() on a half-made one reads nulls
+    if ext.settled and not ext.settled() then return end
     if not world_shared() or not cfg.gimmick_sync then return end
     gimmick_scan(t_now)
     local st_net = session.status
@@ -4259,6 +4336,7 @@ end
 -- every frame: our copies' joints eased toward the partner's
 re.on_application_entry("LateUpdateBehavior", function()
     if next(J.drive) == nil then return end
+    if me.go == nil then J.drive = {} return end -- (modified build) a load screen: those joints are going away
     local t = now()
     local dt = math.min(0.1, t - (J.late_t or t))
     J.late_t = t
@@ -5231,11 +5309,11 @@ if M_PLAY then
     end, nil)
 end
 
-ext.cut_ctrl = function(_, kind, data)
+ext.cut_ctrl = function(from, kind, data)
     if not world_shared() then return end
     if kind == MSG.CUT_PLAY then
         local _, chapter, id, n, label, b = string.unpack("<Bs1i4i4s2B", data)
-        if chapter == me.chapter then cut.mirror = { id = id, n = n, label = label, b = b == 1, at = now() + 3, sent = now() } end
+        if chapter == me.chapter then cut.mirror = { id = id, n = n, label = label, b = b == 1, at = now() + 3, sent = now(), from = from } end
         return
     end
     if not cfg.skip_together then return end
@@ -5251,7 +5329,16 @@ ext.cut_gui = function()
         cut.mirror = nil
         local m = mediator()
         local mine = cut.played[mr.id]
-        if m and me.go and t - mr.at < 12 and not (mine and t - mine < cut.REPLAY_WINDOW) and current_event(m) ~= mr.id
+        -- (modified build) only with the partner near us (30 m): far ahead, their scene's area and actors
+        -- weren't set up in this game and the event ran on missing objects
+        local near = false
+        pcall(function()
+            local p = peers[mr.from]
+            local s = p and p.snaps and p.snaps[#p.snaps]
+            local my = me.go:call("get_Transform"):call("get_Position")
+            near = s ~= nil and s.pos ~= nil and (s.pos - my):length() < 30
+        end)
+        if m and me.go and near and t - mr.at < 12 and not (mine and t - mine < cut.REPLAY_WINDOW) and current_event(m) ~= mr.id
             and not m:call("get_IsPlayingCutScene") then
             cut.mirroring = true
             local ok = pcall(M_PLAY.call, M_PLAY, m, mr.id, mr.n, mr.label, mr.b, nil, nil)
@@ -5759,7 +5846,7 @@ end
                 end
             end
             local new_arr = sdk.create_managed_array("app.GuiInventoryContextMenuCommand", #cur + 1):add_ref()
-            for i, c in ipairs(cur) do new_arr[i - 1] = c end
+            for i, c in ipairs(cur) do new_arr[i - 1] = c:add_ref() end -- (modified build) the old list held their only refs
             local cmd = sdk.create_instance("app.GuiInventoryContextMenuCommand"):add_ref()
             cmd:call("set_CommandType", CMD_GIVE)
             cmd:call("set_CanExecute", true)
@@ -6293,7 +6380,11 @@ function W.decode(data)
                     elseif fd[2] == "s" then
                         pcall(o.set_field, o, fd[1], v and perm_string(v) or nil)
                     else
-                        pcall(o.set_field, o, fd[1], (v and objs[v]) or empty_array(fd[3]))
+                        -- (modified build) an object the host had that couldn't be made here is left as
+                        -- this game's constructor made it: written as null it left the restored manager
+                        -- with a null container (a BitArray, a list) the game's update read later (c0000005)
+                        local x = v and objs[v] or empty_array(fd[3])
+                        if x or not v then pcall(o.set_field, o, fd[1], x) end
                     end
                 end
             end
@@ -7178,7 +7269,12 @@ ext.fresh_ctrl = function(from, kind, data)
             if not okj or type(enc) ~= "table" then say("the host's world didn't arrive whole") return end
             local okd, roots, missing, objs = pcall(ext.worldx.decode, enc)
             if not okd then say("couldn't unpack the host's world: %s", tostring(roots)) return end
-            for _, o in ipairs(fresh.world_objs or {}) do pcall(o.release, o) end
+            -- (modified build) the previous world's objects are kept, never released. Released, they took a
+            -- reference from objects the game holds: the game's own statics (never add_ref'd here) and
+            -- children linked by set_field (which counts nothing), freed while the restored game used
+            -- them -> crashes a while after each host save. A little memory each save instead.
+            fresh.world_hist = fresh.world_hist or {}
+            if fresh.world_objs then fresh.world_hist[#fresh.world_hist + 1] = fresh.world_objs end
             fresh.world, fresh.world_objs = roots, objs
             if #missing > 0 then say("the host's world: %d objects this game doesn't know", #missing) end
             if fresh.phase == "await_world" and me.go == nil then
@@ -8406,6 +8502,8 @@ end, nil)
 -- grabs that include our player
 local function grapple_hook(args)
     if me.go == nil then return end
+    -- (modified build) every overload is hooked: one whose first argument isn't an object array is left alone
+    if not sdk.is_managed_object(args[3]) then return end
     local arr = sdk.to_managed_object(args[3])
     local ok, list = pcall(function() return arr:get_elements() end)
     if not ok then return end
@@ -8863,7 +8961,28 @@ end
 -- enemies, item boxes) is dropped and the Lua wrappers are collected at once, and the old player
 -- object is left alone until the new one shows up. Holding them through the unload corrupted the
 -- game's memory (a crash a second later, in its lock-on scan).
+-- (modified build) every cache of scene objects outside the five reset functions, emptied without calling
+-- into the game (the objects may already be gone)
+ext.scene_caches_reset = function()
+    local J = ext.gim_joints
+    if J then
+        J.index, J.cache, J.drive, J.near, J.last, J.moving, J.driven_at = {}, {}, {}, {}, {}, {}, {}
+        J.index_t, J.near_t, J.index_chapter = 0, 0, ""
+    end
+    local npc = ext.npc
+    if npc then
+        npc.puppets, npc.index, npc.states, npc.nav, npc.owner, npc.mine = {}, {}, {}, {}, {}, {}
+        npc.index_t, npc.index_chapter, npc.owner_chapter = 0, "", ""
+    end
+    if ext.npc_cache then ext.npc_cache.list, ext.npc_cache.t, ext.npc_cache.dbl = {}, 0, {} end
+    if ext.ground then ext.ground.cc, ext.ground.cc_go = nil, 0 end
+    if ext.life then ext.life.ic_handle, ext.life.revive_next = nil, nil end
+    if ext.mark_scene then pcall(ext.mark_scene) end
+    if ext.lock_props then ext.lock_props.list = nil end
+end
+
 local function scene_leaving()
+    pcall(ext.scene_caches_reset) -- (modified build) also when our player was already gone
     if me.go ~= nil then
         me.leaving = { addr = me.go_addr, till = now() + 60, joint = me.joints and me.joints[1] and me.joints[1]:get_address() or 0 }
         forget_player() -- on_player_lost: puppets destroyed, enemies / world / gimmicks / story / box reset
@@ -9303,6 +9422,13 @@ end
 
 function cs.request(target_kind)
     if cs.swapping or me.go == nil then return false end
+    -- (modified build) off unless char_swap is set in re9coop_config.json: the swap turns on whole other
+    -- chapter folders inside the running scene and never off again, and hands the game a PlayerContext unit
+    -- made by hand (.ctor only, fields the game fills itself left null): both fit the c0000005 crashes
+    if not cfg.char_swap then
+        cs.status = "character swap is off in this build (each player keeps the chapter's character)"
+        return false
+    end
     if target_kind == "auto" then
         if cs.story_kind == nil or me.kind == cs.story_kind then return false end
         target_kind = cs.story_kind
@@ -9658,28 +9784,51 @@ local function get_empty_guid()
     return empty_guid
 end
 
+-- (modified build) the title menu's texts are written only while that menu is up and steady, and only
+-- when they change. They were written every frame; once Continue / Load / New Game started, the menu's
+-- GUI was being torn down and a write into a text already gone crashed the game (c0000005 after
+-- "Exception thrown in REMethodDefinition::invoke for via.gui.Text.set_Message" and
+-- GuiFluentScrollListHelper.setSelectItemIndex, 2026-12-19 logs).
+lobby.gui_block_until = 0
+lobby.gui_text = {} -- element address -> last text written
+lobby.block_gui = function(secs)
+    lobby.gui_block_until = math.max(lobby.gui_block_until or 0, ext.now() + (secs or 60))
+    lobby.gui_text = {}
+    lobby.ui1010 = nil
+end
+lobby.gui_ok = function()
+    if me.go ~= nil then return false end
+    if ext.now() < (lobby.gui_block_until or 0) then return false end
+    if ext.fresh and (ext.fresh.phase == "loading_world" or ext.fresh.phase == "starting") then return false end
+    return ext.title_controller ~= nil and ext.title_controller() ~= nil -- menu ready (phase 7)
+end
+local function gui_set_text(el, txt)
+    txt = txt or ""
+    local a = el:get_address()
+    if lobby.gui_text[a] == txt then return end
+    lobby.gui_text[a] = txt
+    local eg = get_empty_guid()
+    if eg then pcall(el.call, el, "set_MessageId", eg) end
+    pcall(el.call, el, "set_Message", txt)
+end
+
 local function set_guide_desc(txt)
+    if not lobby.gui_ok() then return end
     local u4 = find_ui0400()
     if u4 == nil then return end
     pcall(function()
         local dt = u4:get_field("_DescriptionText")
-        if dt then
-            local eg = get_empty_guid()
-            if eg then pcall(dt.call, dt, "set_MessageId", eg) end
-            pcall(dt.call, dt, "set_Message", txt or "")
-        end
+        if dt then gui_set_text(dt, txt) end
     end)
 end
 
 local function set_item_text(row_ctrl, txt, dim, hide_new)
-    if row_ctrl == nil then return end
+    if row_ctrl == nil or not lobby.gui_ok() then return end
     local c = row_ctrl:call("get_Child")
     while c do
         local nm = c:call("get_Name")
         if nm == "m_name" then
-            local eg = get_empty_guid()
-            if eg then pcall(c.call, c, "set_MessageId", eg) end
-            pcall(c.call, c, "set_Message", txt or "")
+            gui_set_text(c, txt)
             if dim ~= nil then
                 pcall(c.call, c, "set_Alpha", dim and 0.45 or 1.0)
             end
@@ -10067,6 +10216,7 @@ local function build_lobby_rows()
 end
 
 local function unlock_ui1010_input(ui)
+    if not lobby.gui_ok() then return end
     local h = ui and ui:get_field("_ScrollListHelper")
     if h == nil then return end
     pcall(h.call, h, "setInputEnable(System.Boolean, System.Boolean)", true, true)
@@ -10075,7 +10225,7 @@ local function unlock_ui1010_input(ui)
 end
 
 local function call_update_items(ui, vals, focus_idx)
-    if ui == nil or #vals == 0 then return false end
+    if ui == nil or #vals == 0 or not lobby.gui_ok() then return false end
     local t_st = sdk.typeof("app.GuiTitleSelectType")
     if t_st == nil then return false end
     local arr = sdk.create_managed_array(t_st, #vals):add_ref()
@@ -10083,6 +10233,7 @@ local function call_update_items(ui, vals, focus_idx)
         arr[i - 1] = v
     end
     lobby.active_arr = arr
+    lobby.gui_text = {}
     lobby.internal_upd = true
     local ok = pcall(ui.call, ui, "updateItems(app.GuiTitleSelectType[], app.GuiTitleSelectType, System.Boolean)", arr, 0, false)
     lobby.internal_upd = false
@@ -10098,7 +10249,7 @@ local function call_update_items(ui, vals, focus_idx)
 end
 
 local function ui1010_ready(ui)
-    if ui == nil or me.go ~= nil then return false end
+    if ui == nil or me.go ~= nil or not lobby.gui_ok() then return false end
     if not (ext.title_controller and ext.title_controller() ~= nil) then return false end
     local ok_act, is_act = pcall(ui.call, ui, "get_IsActive")
     if not (ok_act and is_act) then return false end
@@ -10106,7 +10257,7 @@ local function ui1010_ready(ui)
 end
 
 local function apply_ui1010_labels(ui)
-    if ui == nil then return end
+    if ui == nil or not lobby.gui_ok() then return end
     local h = ui:get_field("_ScrollListHelper")
     local sl = h and h:get_field("_ScrollList")
     if sl == nil then return end
@@ -10211,14 +10362,15 @@ function lobby.exit(for_launch)
     lobby.rows_sig = ""
     clear_diorama()
     apply_diorama_scene(1)
-    if not for_launch or me.go == nil then
+    if for_launch then lobby.block_gui(60) end
+    if not for_launch then
         local ui = find_ui1010()
         if ui and lobby.orig_types then
             lobby.menu_patched = false
             sync_ui1010_list(ui)
             if lobby.coop_idx ~= nil then
                 local h = ui:get_field("_ScrollListHelper")
-                if h then pcall(h.call, h, "setSelectItemIndex(System.Int32)", lobby.coop_idx) end
+                if h and lobby.gui_ok() then pcall(h.call, h, "setSelectItemIndex(System.Int32)", lobby.coop_idx) end
             end
             unlock_ui1010_input(ui)
         end
@@ -10243,7 +10395,7 @@ function lobby.enter(ui)
     if u then
         sync_ui1010_list(u)
         local h = u:get_field("_ScrollListHelper")
-        if h then pcall(h.call, h, "setSelectItemIndex(System.Int32)", 0) end
+        if h and lobby.gui_ok() then pcall(h.call, h, "setSelectItemIndex(System.Int32)", 0) end
     end
     send_lobby_state()
     return true
@@ -10261,7 +10413,11 @@ function lobby.launch_load()
     local tfc = ext.title_controller and ext.title_controller()
     if tfc == nil then return false end
     lobby.exit(false)
-    pcall(tfc.call, tfc, "onLoadGame")
+    -- (modified build) a frame later: the menu was rebuilt and torn down in the same step (title crash)
+    ext.later(function()
+        local t2 = ext.title_controller and ext.title_controller()
+        if t2 then pcall(t2.call, t2, "onLoadGame") end
+    end)
     return true
 end
 
@@ -10269,7 +10425,10 @@ function lobby.launch_new()
     local tfc = ext.title_controller and ext.title_controller()
     if tfc == nil then return false end
     lobby.exit(false)
-    pcall(tfc.call, tfc, "onNewGame")
+    ext.later(function()
+        local t2 = ext.title_controller and ext.title_controller()
+        if t2 then pcall(t2.call, t2, "onNewGame") end
+    end)
     return true
 end
 
@@ -10563,6 +10722,7 @@ if T_UI1010 then
             end
         end, function(retval)
             if pending_ui then
+                lobby.gui_text = {} -- the game rewrote the rows: ours go on again
                 apply_ui1010_labels(pending_ui)
                 pending_ui = nil
             end
@@ -10690,6 +10850,7 @@ if T_TFC then
         if mt then
             sdk.hook(mt, function()
                 if lobby.open then lobby.exit(true) end
+                lobby.block_gui(60) -- the title menu goes away now: no more writes into it
             end, nil)
         end
     end
@@ -10774,7 +10935,8 @@ re.on_draw_ui(function()
         if not st.direct and imgui.button("Invite friends (Steam overlay)") then net.invite() end
         if not (ext.fresh_hold and ext.fresh_hold()) then
             imgui.same_line()
-            if imgui.button("Teleport to partner") then say("%s", teleport_to_partner()) end
+            -- (modified build) menu buttons that change the game run in the game's update (ext.later), not from the UI
+            if imgui.button("Teleport to partner") then ext.later(function() say("%s", teleport_to_partner()) end) end
             imgui.same_line()
             if imgui.button("Go to partner's chapter") then say("%s", go_to_partner_chapter()) end
         end
@@ -10859,7 +11021,7 @@ re.on_draw_ui(function()
     imgui.separator()
     if me.go == nil and ext.lobby then
         if imgui.button(ext.lobby.open and "Close Title Co-op Lobby" or "Open Title Co-op Lobby") then
-            if ext.lobby.open then ext.lobby.exit(false) else ext.lobby.enter() end
+            ext.later(function() if ext.lobby.open then ext.lobby.exit(false) else ext.lobby.enter() end end)
         end
     end
     if ext.charsel then
@@ -10888,17 +11050,17 @@ re.on_draw_ui(function()
         imgui.text("Control mode: " .. tostring(cfg.perspective))
         if imgui.button("Story default##persp_auto") then
             cfg.perspective = "auto" save_cfg()
-            if me.go and ext.apply_perspective then ext.apply_perspective(true) end
+            ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
         end
         imgui.same_line()
         if imgui.button("Third Person##persp_tps") then
             cfg.perspective = "tps" save_cfg()
-            if me.go and ext.apply_perspective then ext.apply_perspective(true) end
+            ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
         end
         imgui.same_line()
         if imgui.button("First Person##persp_fps") then
             cfg.perspective = "fps" save_cfg()
-            if me.go and ext.apply_perspective then ext.apply_perspective(true) end
+            ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
         end
     end
     imgui.separator()
@@ -10933,7 +11095,7 @@ re.on_draw_ui(function()
 
     imgui.separator()
     local c, v = imgui.checkbox("Self test (see your own echo next to you)", loopback)
-    if c then set_loopback(v) end
+    if c then ext.later(function() set_loopback(v) end) end
     local changed = false
     c, v = imgui.checkbox("Self test: echo faces you", cfg.loopback_face); if c then cfg.loopback_face, changed = v, true end
     c, v = imgui.checkbox("Partner's muzzle flash and gun sounds", cfg.shot_fx); if c then cfg.shot_fx, changed = v, true end
@@ -10958,7 +11120,7 @@ re.on_draw_ui(function()
     c, v = imgui.checkbox("Co-op lobby on Main Menu", cfg.title_coop_menu)
     if c then
         cfg.title_coop_menu, changed = v, true
-        if ext.lobby_refresh_menu then ext.lobby_refresh_menu() end
+        if ext.lobby_refresh_menu then ext.later(ext.lobby_refresh_menu) end
     end
     c, v = imgui.slider_int("Pose updates per second", cfg.send_hz, 5, 30); if c then cfg.send_hz, changed = v, true end
     c, v = imgui.slider_float("Smoothing delay (s)", cfg.interp_delay, 0.05, 0.4); if c then cfg.interp_delay, changed = v, true end

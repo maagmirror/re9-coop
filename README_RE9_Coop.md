@@ -12,8 +12,19 @@
 > - **Loot:** por defecto cada jugador tiene su propia copia de munición, curas, materiales y drops de enemigos (`pickups_for_both = true`); el enemigo sigue siendo uno solo para ambos.
 >
 > - **Enemigos (2):** un enemigo sin spawn control conocido ahora también muere en el juego del compañero (antes quedaba vivo en uno solo).
-> - **Crash (experimental):** se salta `LockOnTargetDriver.updateIgnorePlayerThrowingTargetFlags`, donde crasheaban ambos juegos (`c0000005` en `BitArrayApp.isTrue`) en zonas con la gritona.
-> - **Versión:** `0.17.2-mod1`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Crash / sonido / Crash / sound:** los enemigos del compañero solo tienen copia en tu juego si están a menos de 35 m de vos (se quitan pasados 45 m; los jefes no). Antes, con el compañero más adelante, tu juego creaba y actualizaba sus enemigos en zonas no cargadas (ambos juegos crasheaban con `c0000005`) y se oían sus zombies de lejos. Los disparos y pasos del compañero tampoco se oyen si está a más de 40 m.
+> - **Crash en el menú / Title menu crash:** los textos del menú principal solo se escriben con el menú listo y cuando cambian; al darle Continue / Cargar / Nueva partida se dejan de tocar (antes se escribían cada frame y el juego crasheaba al destruir el menú).
+> - **Estabilidad (revisión completa / full crash audit, mod5):**
+>   - El invitado ya no libera, en cada guardado del host, objetos que el juego sigue usando (estáticos del juego y partes del mundo restaurado): causa probable de los crashes "de la nada".
+>   - Al restaurar el mundo del host ya no se escribe null sobre contenedores que este juego no pudo recrear.
+>   - Copias de enemigos del compañero: no se despiertan ni se fuerzan a actualizar en zonas no cargadas, el juego las puede dormir (out-of-area activo), no se matan dormidas, y si no se pueden guardar recuperan su IA.
+>   - Cambio de personaje Leon/Grace **desactivado** por defecto (`char_swap` en la config): activaba capítulos enteros del juego y armaba a mano el contexto del jugador.
+>   - Escenas: solo se copia la cinemática del compañero si está a menos de 30 m.
+>   - Pantallas de carga: se vacían todas las cachés de objetos de escena (articulaciones, NPCs, triggers, controlador de suelo, iconos).
+>   - Botones del menú Insert y Cargar / Nueva partida del lobby se ejecutan dentro del ciclo del juego.
+>   - Sonidos del cuerpo del compañero se reproducen en su posición (no pegados a su objeto); arma del compañero ya no escribe en articulaciones viejas; caché de articulaciones de enemigos expira a los 2 s; referencias de menú de inventario y de puertas retenidas.
+>   - Diagnóstico: `reframework/data/re9coop_debug.log` registra por qué una puerta deja de seguir al compañero y los intentos de matar enemigos que el compañero mató.
+> - **Versión:** `0.17.2-mod5`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
