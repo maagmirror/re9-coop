@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod36" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod43" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -51,7 +51,8 @@ local cfg = {
     save_with_host = true,    -- the guest's game autosaves whenever the host's game saves
     revive = true,            -- a lethal hit downs you while your partner is with you; they get you up
     pickups_for_both = true,
-    host_enemies = true, -- (mod32) the host's game runs every enemy it has (no handovers by distance)
+    host_runs_all = false, -- (mod37, was mod32's host_enemies) the host's game runs every enemy it has. Off: an
+                           -- enemy is run by the nearer player's game, the only one where it hunts that player
     cut_gather2 = false, -- (mod23) a partner's story cutscene brings us next to them (mod33: off; it plays when we get there)
     recipe_sync = true,       -- a crafting recipe one player unlocks is unlocked for both
     respawn_at_partner = true, -- down and not got up in time: you come to next to your partner
@@ -239,6 +240,8 @@ local function forget_player()
     me.weapon_tr, me.wb_state = nil, nil
     me.sc_addr = 0
     me.chapter, me.kind = "", ""
+    me.sc_by_mesh = {} -- (mod39) our old guns' sound containers: freed with the old scene (crash if used)
+    me.gun_set, me.last_gun, me.last_gun_snd, me.want_shot_snd = nil, nil, nil, nil -- (mod40) same
 end
 
 local function read_appearance(go)
@@ -350,7 +353,7 @@ local function refresh_player()
     if me.leaving then
         if a == me.leaving.addr and now() < me.leaving.till then
             local ok_js, js = pcall(function() return go:call("get_Transform"):call("get_Joints") end)
-            local first = ok_js and js and js:call("get_Length") > 0 and js:call("GetValue(System.Int32)", 0)
+            local first = ok_js and js and (js:call("get_Length") or 0) > 0 and js:call("GetValue(System.Int32)", 0)
             if first == nil or first:get_address() == me.leaving.joint then return false end
             a = -1 -- a new player in the old one's place
         end
@@ -370,15 +373,26 @@ local function refresh_player()
             local ok_f, folder = pcall(go.call, go, "get_Folder")
             local path = ok_f and folder and folder:call("get_Path") or ""
             local fchap = path:match("^MainGame/([^/]+)") or path
-            if fchap ~= "" and me.chapter ~= "" and fchap ~= me.chapter then a = -1 end
+            local want = me.charsel_chapter and me.charsel_chapter(fchap) or fchap -- (mod39) as it is set below
+            if fchap ~= "" and me.chapter ~= "" and want ~= me.chapter then a, me.redetect_folder = -1, true end
         end
     end
+    -- (mod39) the same object again at most every 5 s (a check that can't settle mustn't loop)
+    -- (mod41) only for the folder check: joints rebuilt always re-detect (old joints are freed objects)
+    if a == -1 and me.redetect_folder and addr(go) == (me.redetect_addr or 0) and now() < (me.redetect_t or 0) then a = me.go_addr end
+    if a == -1 and me.redetect_folder then me.redetect_addr, me.redetect_t = addr(go), now() + 5 end
+    me.redetect_folder = nil
     if a ~= me.go_addr then
+        -- (mod41) the same player object read again (a view switch, a folder change): its scene is alive
+        me.redetect_same = a == -1 and me.go ~= nil and addr(go) == me.go_addr
         forget_player()
+        me.redetect_same = nil
         me.pc, me.go, me.go_addr = pc, go, addr(go)
         local ok_js, js = pcall(function() return go:call("get_Transform"):call("get_Joints") end)
         if not ok_js or js == nil then forget_player() return false end
-        me.joints = js:get_elements()
+        local jl = elements(js) -- (mod39) get_elements throws on the wrapped arrays: half-set player, no pose
+        if jl == nil or #jl == 0 then forget_player() return false end
+        me.joints = jl
         me.names = {}
         for i, j in ipairs(me.joints) do
             me.names[i] = j:call("get_Name")
@@ -1069,12 +1083,14 @@ ext.dbg = function(fmt, ...)
     local ok, msg = pcall(string.format, fmt, ...)
     local l = ext.dbg_lines
     l[#l + 1] = string.format("%.2f %s %s", os.clock(), me.chapter or "", ok and msg or fmt)
+    ext.dbg_dirty = true -- (mod42)
     if #l > 800 then table.move(l, #l - 599, #l, 1) for i = #l, 601, -1 do l[i] = nil end end
 end
 ext.dbg_flush = function()
     if not cfg.debug_log or os.clock() < ext.dbg_flush_t then return end
     ext.dbg_flush_t = os.clock() + 5
-    if #ext.dbg_lines == 0 then return end
+    if #ext.dbg_lines == 0 or not ext.dbg_dirty then return end
+    ext.dbg_dirty = false
     pcall(fs.write, "re9coop_debug.log", table.concat(ext.dbg_lines, "\n") .. "\n")
 end
 re.on_frame(function() pcall(ext.dbg_flush) end)
@@ -1107,19 +1123,62 @@ local fx_out = {}          -- our own shots / gun sounds caught by the hooks, se
 local fx_replaying = false -- true while we play a partner's sound, so our own hook ignores it
 
 -- One muzzle flash per shot of our equipped gun.
+-- (mod40) our weapon: the equipped one, or any arm* object of our player and its children (me.gun_set,
+-- refreshed every second). Matched against the one object read_weapon picks, a gun whose shots come from
+-- another of its parts (machine guns, first person) sent none: the partner didn't hear them.
+me.is_gun = function(a)
+    return a ~= 0 and (a == me.weapon_go_addr or (me.gun_set ~= nil and me.gun_set[a] == true))
+end
+me.refresh_gun_set = function()
+    local set = {}
+    pcall(function()
+        local c = me.go:call("get_Transform"):call("get_Child")
+        while c do
+            local cgo = c:call("get_GameObject")
+            if (cgo:call("get_Name") or ""):match("^arm") then
+                set[cgo:get_address()] = true
+                local cc = c:call("get_Child")
+                while cc do
+                    set[cc:call("get_GameObject"):get_address()] = true
+                    cc = cc:call("get_Next")
+                end
+            end
+            c = c:call("get_Next")
+        end
+    end)
+    me.gun_set = set
+end
+
 sdk.hook(M_MUZZLE, function(args)
-    if me.weapon_go_addr == 0 or #fx_out >= 32 then return end
+    if #fx_out >= 32 then return end
     local this = sdk.to_managed_object(args[2])
     local go = this and this:call("get_GameObject")
-    if go and go:get_address() == me.weapon_go_addr then fx_out[#fx_out + 1] = string.pack("<B", MSG_SHOT) end
+    if go and me.is_gun(go:get_address()) then
+        fx_out[#fx_out + 1] = string.pack("<B", MSG_SHOT)
+        -- (mod40) our gun's shot sound: the gun sound right around the flash (a fallback for the partner's)
+        local t = os.clock()
+        local ls = me.last_gun_snd
+        if ls and t - ls.t < 0.1 then me.last_gun = { sc = ls.sc, id = ls.id, go_addr = me.go_addr, gun = ls.gun } else me.want_shot_snd = t end
+    end
 end, nil)
 
 -- Every sound our gun makes (shot, tail, mechanics, raise / lower, empty click): the first
 -- GameObject argument is the gun. Compared as raw pointers: this runs for every sound in the game.
 sdk.hook(M_SND_FULL, function(args)
-    if fx_replaying or me.weapon_go_addr == 0 or #fx_out >= 32 then return end
-    if sdk.to_int64(args[4]) == me.weapon_go_addr then
-        fx_out[#fx_out + 1] = string.pack("<BI4", MSG_SOUND, sdk.to_int64(args[3]) & 0xFFFFFFFF)
+    if fx_replaying or #fx_out >= 32 then return end
+    if me.is_gun(sdk.to_int64(args[4])) then
+        local id = sdk.to_int64(args[3]) & 0xFFFFFFFF
+        fx_out[#fx_out + 1] = string.pack("<BI4", MSG_SOUND, id)
+        local t = os.clock()
+        if me.want_shot_snd and t - me.want_shot_snd < 0.1 then
+            me.want_shot_snd = nil
+            me.last_gun = { sc = sdk.to_managed_object(args[2]), id = id, go_addr = me.go_addr, gun = sdk.to_int64(args[4]) }
+        else
+            me.last_gun_snd = me.last_gun_snd or {}
+            me.last_gun_snd.t, me.last_gun_snd.id = t, id
+            me.last_gun_snd.sc = sdk.to_managed_object(args[2])
+            me.last_gun_snd.gun = sdk.to_int64(args[4])
+        end
     end
 end, nil)
 
@@ -1176,7 +1235,8 @@ me.sc_for_mesh = function(mesh_path)
     if mesh_path == nil or mesh_path == "" or me.go == nil then return nil end
     local hit = me.sc_by_mesh[mesh_path]
     if hit ~= nil then
-        if hit and hit.go_addr == me.go_addr then return hit.sc end
+        -- (mod41) a miss is kept 5 s too (each partner gun sound walked all our weapons)
+        if hit and hit.go_addr == me.go_addr and (hit.sc ~= nil or now() < (hit.t or 0)) then return hit.sc end
     end
     local found
     pcall(function()
@@ -1202,14 +1262,14 @@ me.sc_for_mesh = function(mesh_path)
             c = c:call("get_Next")
         end
     end)
-    me.sc_by_mesh[mesh_path] = found and { sc = found, go_addr = me.go_addr } or nil
+    me.sc_by_mesh[mesh_path] = { sc = found, go_addr = me.go_addr, t = now() + 5 }
     return found
 end
 
-local function play_partner_sound(p, id)
+local function play_partner_sound(p, id, sc_override)
     local pup = p.puppet
     if not cfg.shot_fx or pup == nil or pup.state ~= "ready" or not pup.visible then return end
-    local sc = (p.weapon and me.sc_for_mesh(p.weapon.mesh)) or me.weapon_sc or me.player_sc
+    local sc = sc_override or (p.weapon and me.sc_for_mesh(p.weapon.mesh)) or me.weapon_sc or me.player_sc
     local pos = pup:hand_position()
     if sc == nil or pos == nil then return end
     if me.partner_far(pup) then return end
@@ -1238,7 +1298,12 @@ on_player_lost = function()
         if p.puppet then p.puppet:destroy() p.puppet = nil end
         p.snaps = {}
     end
-    if enemies_reset then enemies_reset(false) end
+    -- (mod41) our player re-detected in the same scene (a view switch rebuilds the body): the scene's
+    -- objects are alive, so enemy and NPC copies get their AI back before they're forgotten. Forgotten
+    -- with it off, they stood frozen (or ran invisible) for the rest of the scene.
+    local alive = me.redetect_same == true and not ext.unloading
+    if alive and ext.npc and ext.npc.release_all then pcall(ext.npc.release_all, true) end
+    if enemies_reset then enemies_reset(alive) end
     if world_reset then world_reset() end
     if gimmick_reset then gimmick_reset() end
     if story_reset then story_reset() end
@@ -1248,11 +1313,51 @@ on_player_lost = function()
     if ext.scene_caches_reset then pcall(ext.scene_caches_reset) end
 end
 
+-- (mod42) a must-arrive message Steam refused (its send queue full: the host's world going out after a
+-- save) was lost for good: a door, a pickup, a story step, a key, an enemy's owner or death never came.
+-- Kept and sent again, in order, at most 30 s; while some wait, new ones queue behind them.
+ext.ctrl_retry = {}
 local function send_ctrl(data, to)
     if net == nil then return end
-    local n = net.send(data, true, CH_CTRL, to)
+    local q = ext.ctrl_retry
+    local known = to == nil or peers[to] ~= nil -- (a member not met yet: sent straight, never queued)
+    if #q > 0 and next(peers) ~= nil and known then
+        if #q < 4000 then q[#q + 1] = { data = data, to = to, t = os.clock() } end
+        return
+    end
+    local n = net.send(data, true, CH_CTRL, to) or 0
     stats.tx, stats.tx_bytes = stats.tx + n, stats.tx_bytes + #data * n
+    if n <= 0 and next(peers) ~= nil and known then q[#q + 1] = { data = data, to = to, t = os.clock() } end
 end
+ext.ctrl_flush = function()
+    local q = ext.ctrl_retry
+    if #q == 0 or net == nil then return end
+    local t = os.clock()
+    local i, sent = 1, 0
+    while i <= #q and sent < 200 do
+        local m = q[i]
+        if t - m.t > 30 or next(peers) == nil or (m.to ~= nil and peers[m.to] == nil) then
+            i = i + 1 -- too old, or nobody to send it to
+        else
+            local n = net.send(m.data, true, CH_CTRL, m.to) or 0
+            if n <= 0 then break end
+            stats.tx, stats.tx_bytes = stats.tx + n, stats.tx_bytes + #m.data * n
+            i, sent = i + 1, sent + 1
+        end
+    end
+    if i > 1 then
+        local n = #q
+        table.move(q, i, n, 1)
+        for k = n - i + 2, n do q[k] = nil end
+    end
+    ext.ctrl_retried = (ext.ctrl_retried or 0) + sent
+end
+re.on_frame(function() pcall(ext.ctrl_flush) end)
+re.on_frame(function()
+    if ext.ver_warn and next(peers) ~= nil then
+        pcall(draw.text, ext.ver_warn, 20, 60, 0xFF3030FF)
+    end
+end)
 ext.Puppet = Puppet
 ext.peers = peers
 ext.send_ctrl = send_ctrl
@@ -1279,6 +1384,13 @@ local function on_ctrl(from, data)
             -- same protocol, other build: the modified fixes only work when both run the same file
             say("WARNING: %s runs co-op %s, we have %s: use the same re9coop_main.lua", name, ver, VERSION)
         end
+        -- (mod42) kept, and shown on screen while it lasts (a line in the log went unnoticed)
+        p.ver = ver
+        if from ~= LOOPBACK_ID and (proto ~= PROTO or ver ~= VERSION) then
+            ext.ver_warn = string.format("CO-OP: %s runs %s, you run %s. Use the same re9coop_main.lua!", name, ver, VERSION)
+        elseif from ~= LOOPBACK_ID then
+            ext.ver_warn = nil
+        end
     elseif kind == MSG_APPEAR then
         local ok, a = pcall(read_appear, data)
         if not ok then return end
@@ -1294,7 +1406,17 @@ local function on_ctrl(from, data)
         local _, mesh, mat, pj, px, py, pz, rw, rx, ry, rz = string.unpack("<Bs2s2s1fffffff", data)
         p.weapon = { mesh = mesh, mat = mat, pj = pj, px = px, py = py, pz = pz, rw = rw, rx = rx, ry = ry, rz = rz }
     elseif kind == MSG_SHOT then
-        if cfg.shot_fx and p.puppet then p.puppet:flash(now()) end
+        if cfg.shot_fx and p.puppet then
+            p.puppet:flash(now())
+            -- (mod40) a gun we don't carry has no sound bank loaded here: its shots were silent. Our own
+            -- gun's shot plays for it instead (known once we've fired ours in this scene).
+            local lg = me.last_gun
+            -- (only while that gun is still one of ours: its sound container lives with it)
+            if lg and lg.go_addr == me.go_addr and lg.sc and me.is_gun(lg.gun or 0)
+                and not (p.weapon and me.sc_for_mesh(p.weapon.mesh)) then
+                play_partner_sound(p, lg.id, lg.sc)
+            end
+        end
     elseif kind == MSG_SOUND then
         local _, id = string.unpack("<BI4", data)
         play_partner_sound(p, id)
@@ -1310,6 +1432,7 @@ local function on_ctrl(from, data)
         local _, t = string.unpack("<Bd", data)
         p.rtt = now() - t
     elseif kind == MSG_BYE then
+        ext.last_bye = { id = from, t = now() } -- (mod43)
         drop_peer(from)
     elseif (kind >= MSG_ENEMY and kind <= MSG_ENEMY_PRESENCE or kind == MSG.ENEMIES_DEAD) and enemy_ctrl then
         enemy_ctrl(from, kind, data)
@@ -1355,6 +1478,8 @@ local function on_pose(from, data, t_now)
     -- clock offset = smallest (arrival - send) seen, slowly forgotten so drift is tracked
     local sample = t_now - s.t
     p.off = (p.off == nil) and sample or math.min(p.off + 0.0005, sample)
+    -- (mod43) back after more than 10 s without a word (a network blip): the host sends its world again
+    if p.last and t_now - p.last > 10 then p.gap_back = true end
     p.last = t_now
     p.chapter = s.chapter
     p.flags = s.flags
@@ -1600,12 +1725,31 @@ local function release_puppet(id, restore_ai)
     if pup == nil then return end
     if pup.hp_addr ~= 0 then foes.hp_owner[pup.hp_addr] = nil end
     if pup.ctl_addr ~= 0 then foes.ctl_owner[pup.ctl_addr] = nil end
-    if restore_ai then pcall(set_ai, pup.upd, pup.go, true) end
+    if restore_ai then
+        pcall(set_ai, pup.upd, pup.go, true)
+        -- (mod37) and drawn: a copy hidden for a gap in the stream got its AI back invisible when it came
+        -- to us (the invisible zombies that hit you)
+        pcall(pup.go.call, pup.go, "set_DrawSelf", true)
+        if foes.hidden then foes.hidden[id] = nil end
+    else
+        -- (mod39) left with its AI off and maybe hidden: put right if it ever comes to us
+        foes.hidden = foes.hidden or {}
+        foes.hidden[id] = true
+    end
     foes.puppets[id] = nil
 end
 
 -- scene_alive = false after a load screen: the objects may be gone, so only forget them.
 enemies_reset = function(scene_alive)
+    pcall(foes.dead_store) -- (mod39) the last 5 s of the partner's kills, before the list is cleared
+    -- (mod41) copies we let go hidden / without AI get both back when the sharing ends with the scene up
+    -- (the partner leaving): forgotten, they were invisible zombies in our game for good
+    if scene_alive and foes.hidden then
+        for id in pairs(foes.hidden) do
+            local e = foes.index[id]
+            if e and not foes.puppets[id] then pcall(foes.unhide, id, e) end
+        end
+    end
     for id in pairs(foes.puppets) do
         if scene_alive then release_puppet(id, true) end
     end
@@ -1614,6 +1758,7 @@ enemies_reset = function(scene_alive)
     foes.dead, foes.peer_dead, foes.peer_killed = {}, {}, {}
     foes.dead_loaded, foes.dead_sig = nil, nil -- (mod31) reloaded from the file for the chapter
     foes.peer_kill_t, foes.peer_kill_tries, foes.dead_sent_peers, foes.next_dead_scan = {}, {}, {}, 0
+    foes.handed, foes.own_ctl, foes.hidden = {}, {}, {} -- (mod37, mod39)
 end
 
 -- Only after the spawn has completed with its AI on: turning AI off earlier leaves it asleep.
@@ -1631,9 +1776,18 @@ end
 local function puppetize(id, e, wake)
     local ctl = spawn_control(e)
     local go = ctl and ctl:call("getSpawnInstance")
-    if go == nil or not ctl:call("get_HasCompletedSpawn") then return end
+    if ctl and (go == nil or not ctl:call("get_HasCompletedSpawn")) then return end
+    -- (mod39) no spawn control here (a wave / script spawn, or its area's data not indexed yet): its own
+    -- object. It was never made a copy: our game ran its AI too, a second zombie hunting us here.
+    if go == nil then
+        local okg, g = pcall(e.ctx.call, e.ctx, "get_GameObject")
+        go = okg and g or nil
+        if go == nil then return end
+    end
     if not go:call("get_UpdateSelf") then
         pcall(go.call, go, "set_DrawSelf", false)
+        foes.hidden = foes.hidden or {}
+        foes.hidden[id] = true -- (mod39) shown again if it comes to us
         -- (modified build) woken only near our player (its area loaded here); far, it waits asleep
         if wake then go:call("set_UpdateSelf", true) end -- (mod28: original)
         return
@@ -1720,7 +1874,7 @@ local function take_over(id)
     -- handed to us already dead in the owner's game: it must die here, not get its AI back and hunt us
     -- (the states entry with F_DEAD is dropped below, so the kill goes through peer_dead)
     if st and (st.flags or 0) & F_DEAD ~= 0 then foes.peer_dead[id] = true end
-    if e and st and st.hp then
+    if e and st and st.hp and st.hp > 0 then -- (mod39) 0 = the owner couldn't read it; a death comes as F_DEAD
         local hp = e.ctx:call("get_HitPoint")
         local cur = hp and hp:call("get_CurrentHitPoint") or 0
         if cur > st.hp then apply_damage(e, 0, cur - st.hp, false, false) end
@@ -1728,12 +1882,111 @@ local function take_over(id)
     if pup then release_puppet(id, true) end
     foes.states[id] = nil
     foes.stats.handovers = foes.stats.handovers + 1
+    -- (mod37) an enemy handed to us alive: our game didn't spawn it on its own (it copied the partner's),
+    -- so it saw it out of its area and put it away / to sleep a few seconds later, by our player: gone
+    -- here, handed back, copied, handed over again (the "guest gone" swaps in the log, every few seconds)
+    -- (the guest only: the host's world is the one the enemies come from)
+    if e and not foes.arbiter and (pup ~= nil or st ~= nil) and not (st and (st.flags or 0) & F_DEAD ~= 0) and not foes.peer_dead[id] then
+        foes.handed = foes.handed or {}
+        foes.own_ctl = foes.own_ctl or {}
+        local old = foes.handed[id]
+        if old and old.ctl_addr ~= 0 then foes.own_ctl[old.ctl_addr] = nil end
+        local okc, ctl = pcall(spawn_control, e)
+        local a = okc and addr(ctl) or 0
+        foes.handed[id] = { t = now(), ctl_addr = a }
+        if a ~= 0 then foes.own_ctl[a] = id end
+        pcall(foes.handed_check, id, foes.handed[id])
+    end
+end
+
+-- (mod39) an enemy of ours that was a copy once (AI off, maybe hidden, without a puppet entry): its AI
+-- back and drawn. The copy put away / put to sleep and resumed by the game as ours ran invisible.
+foes.unhide = function(id, e)
+    if not (foes.hidden and foes.hidden[id]) then return end
+    foes.hidden[id] = nil
+    pcall(function()
+        local go = e.ctx:call("get_GameObject")
+        local upd = e.ctx:call("get_CharacterUpdaterBase")
+        if upd and go then set_ai(upd, go, true) end
+        if go then go:call("set_DrawSelf", true) end
+    end)
+end
+
+-- (mod37) our player's distance to an enemy of ours, nil if unknown
+foes.dist_me = function(e)
+    local ok, d = pcall(function()
+        local go = e.ctx:call("get_GameObject")
+        return (go:call("get_Transform"):call("get_Position") - me.go:call("get_Transform"):call("get_Position")):length()
+    end)
+    return ok and d or nil
+end
+
+-- (mod37) a handed enemy within 30 m of our player is kept up and awake (its out-of-area driver off):
+-- our area is loaded there. Past 45 m the game has its say again.
+foes.handed_check = function(id, h)
+    local e = foes.index[id]
+    if e == nil or foes.owner[id] ~= true or not e.ctx:call("get_IsSpawn") or e.ctx:call("get_IsDead") then
+        h.near = false
+        return
+    end
+    local d = foes.dist_me(e)
+    if d == nil then return end
+    local go = e.ctx:call("get_GameObject")
+    local oa = go and go:call("getComponent(System.Type)", TYPE_OUT_OF_AREA)
+    -- same floor only (straight-line 30 m reached through floors), and not around a scene
+    local okdy, dy = pcall(function()
+        return math.abs(go:call("get_Transform"):call("get_Position").y - me.go:call("get_Transform"):call("get_Position").y)
+    end)
+    if not okdy or dy > 4 or ext.cutscene_near() then
+        h.near = false
+        return
+    end
+    if d < 30 then
+        h.near = true
+        if oa then oa:call("set_IsEnable", false) h.oa_off = true end
+        -- woken only in the first 15 s after the hand-over (put to sleep later, the game had its reasons)
+        if go and now() - h.t < 15 and not go:call("get_UpdateSelf") then
+            go:call("set_UpdateSelf", true)
+            if not h.woke_logged then
+                h.woke_logged = true
+                ext.dbg("enemy %s handed to us: woken (our game had put it to sleep %.0f m from us)", id:sub(1, 8), d)
+            end
+        end
+    elseif d > 45 then
+        h.near = false
+        if oa and h.oa_off then oa:call("set_IsEnable", true) h.oa_off = false end
+    end
+end
+
+foes.handed_tick = function(t_now)
+    if t_now < (foes.handed_t or 0) or foes.handed == nil or me.go == nil then return end
+    foes.handed_t = t_now + 0.5
+    for id, h in pairs(foes.handed) do
+        if foes.owner[id] ~= true or foes.index[id] == nil or t_now - h.t > 1800 then
+            if h.ctl_addr ~= 0 and foes.own_ctl then foes.own_ctl[h.ctl_addr] = nil end
+            local e = foes.index[id]
+            if h.oa_off and e and foes.owner[id] == true then
+                pcall(function()
+                    local oa = e.ctx:call("get_GameObject"):call("getComponent(System.Type)", TYPE_OUT_OF_AREA)
+                    if oa then oa:call("set_IsEnable", true) end
+                end)
+            end
+            foes.handed[id] = nil
+        else
+            pcall(foes.handed_check, id, h)
+        end
+    end
 end
 
 local function set_owner(id, mine)
     if foes.owner[id] == mine then return end
     foes.owner[id] = mine
     if mine then take_over(id) end
+    if not mine and foes.handed and foes.handed[id] then -- (mod37)
+        local h = foes.handed[id]
+        if h.ctl_addr ~= 0 and foes.own_ctl then foes.own_ctl[h.ctl_addr] = nil end
+        foes.handed[id] = nil
+    end
     -- becoming theirs: enemies_tick turns our copy into a puppet
 end
 
@@ -1859,19 +2112,30 @@ local function send_presence(t_now)
     foes.next_presence = t_now + 0.5
     local t = {}
     local n = 0
+    -- (mod37) the nearest first, and up to 120 (64 picked in table order: with more spawned, a different
+    -- set went each time and the arbiter saw ours come and go)
+    local ok_my, my = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
+    local list = {}
     for id, e in pairs(foes.index) do
         local ok_sp, is_sp = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
-        if ok_sp and is_sp and n < 64 then
+        if ok_sp and is_sp then
             local ok_p, p = pcall(function()
                 local go = e.ctx:call("get_GameObject")
                 return go and go:call("get_Transform"):call("get_Position")
             end)
             if ok_p and p then
                 local ok_d, dead = pcall(e.ctx.call, e.ctx, "get_IsDead")
-                t[#t + 1] = string.pack("<s1fffB", id, p.x, p.y, p.z, (ok_d and dead) and 1 or 0)
-                n = n + 1
+                local d = (ok_my and my) and (p - my):length() or 0
+                if foes.owner[id] == true then d = d - 1000 end -- ours first: the arbiter must see we still have them
+                list[#list + 1] = { id = id, p = p, dead = ok_d and dead, d = d }
             end
         end
+    end
+    table.sort(list, function(a, b) return a.d < b.d end)
+    for _, x in ipairs(list) do
+        if n >= 120 then break end
+        t[#t + 1] = string.pack("<s1fffB", x.id, x.p.x, x.p.y, x.p.z, x.dead and 1 or 0)
+        n = n + 1
     end
     local hp_id = session.status and session.status.owner
     local hp = hp_id and hp_id ~= "" and foes.chapter_peers[hp_id]
@@ -2008,12 +2272,13 @@ local function arbitrate(t_now)
         if dead_flag and here and not dead_remote then
             want_id = "HOST"
         else
-            want_id = foes.owner_decision_multi(cur_id, dead_flag == true, foes.bosses[kind] == true, cands)
-            -- (mod32) the host runs every enemy its game has, while its player stands: handed to the guest by
-            -- distance, the guest's game dropped them a few seconds later and they came back to the host,
-            -- over and over (invisible zombies, kills lost, zombies back alive). The guest gets an enemy
-            -- only when the host's game doesn't have it, or the host is down. At 20-40 ms nobody feels it.
-            if cfg.host_enemies ~= false and not dead_flag and cands[1].here and not cands[1].down then
+            -- (mod37) a new enemy the host's game has starts as the host's: the guest gets it only once it is
+            -- OWNER_HYSTERESIS m nearer to the guest. (mod32 gave the host every enemy it had: an enemy's AI
+            -- only hunts the player of the game running it, so the guest's zombies walked off to the host.)
+            local cur_for = cur_id
+            if cur_for == nil and cands[1].here and not cands[1].down then cur_for = "HOST" end
+            want_id = foes.owner_decision_multi(cur_for, dead_flag == true, foes.bosses[kind] == true, cands)
+            if cfg.host_runs_all == true and not dead_flag and cands[1].here and not cands[1].down then
                 want_id = "HOST"
             end
         end
@@ -2026,6 +2291,17 @@ local function arbitrate(t_now)
         if want_id ~= cur_id and cur_id ~= nil and not dead_flag and cur_ok
             and (t_now - (foes.assigned_t[id] or -100) < 8 or (rep_late and foes.presence_t ~= nil and t_now - (foes.presence_t[cur_id] or -100) < 10)) then
             want_id = cur_id
+        end
+        -- (mod37) an enemy the host's game spawned itself was the host's (foes.owner) but never in
+        -- foes.assigned, so the guest was never told: had its game spawned it too before the host's
+        -- stream came (both loading a room at once, after a load screen), the guest kept it as its own,
+        -- with its AI, and each game ignored the other's stream: two different zombies, one per game
+        -- (seen by one player only, invisible hits). Every enemy is told to every guest once.
+        if foes.assigned[id] == nil and want_id == cur_id and cur_id ~= nil then
+            foes.assigned[id] = cur_id
+            foes.assigned_t[id] = t_now
+            for pid, ch in pairs(per_peer) do ch[#ch + 1] = { id, cur_id == pid } end
+            foes.stats.first_told = (foes.stats.first_told or 0) + 1
         end
         if want_id ~= cur_id then
             foes.assigned_t[id] = t_now
@@ -2170,6 +2446,17 @@ enemy_ctrl = function(from, kind, data)
             apply_damage(e, which, dmg, b1 == 1, b2 == 1)
             foes.stats.dmg_applied = foes.stats.dmg_applied + 1
             if me.on_partner_hit then pcall(me.on_partner_hit, e) end
+        elseif foes.owner[id] == false and not foes.test then
+            -- (mod38) it changed hands while the hit was on its way: passed on to whoever runs it now
+            -- (it was dropped: shots that hit and did nothing)
+            local st = foes.states[id]
+            -- (mod39) the arbiter knows who it handed it to, the hitter included (owners went first)
+            local asg = foes.arbiter and foes.assigned[id]
+            local to = (asg and asg ~= "HOST" and asg) or (st and st.owner_id)
+            if to and (to ~= from or asg == from) and #foes.dmg_out < 256 then
+                foes.dmg_out[#foes.dmg_out + 1] = { to = to, blob = data }
+                foes.stats.dmg_passed = (foes.stats.dmg_passed or 0) + 1
+            end
         end
     elseif kind == MSG_ENEMY_OWNERS then
         if foes.arbiter or foes.test then return end
@@ -2213,7 +2500,7 @@ local function forward_damage(which)
         if foes.bypass or not foes.active then return end
         local id = foes.hp_owner[sdk.to_int64(args[2])]
         if id == nil then return end
-        if #foes.dmg_out < 64 then
+        if #foes.dmg_out < 256 then -- (mod38, was 64: a shotgun's pellets on a group went past it)
             local st = foes.states[id]
             foes.dmg_out[#foes.dmg_out + 1] = {
                 to = st and st.owner_id or foes.peer_id,
@@ -2235,7 +2522,19 @@ local function guard_suspend(args)
     local st = id and foes.states[id]
     local grace = st and foes.bosses[st.kind] and 5.0 or 1.5
     -- (modified build) only a copy near us is kept up: farther, the game's own suspend (an area going off) goes through
-    if st and not st.far and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace then -- (mod28: original, less the far copies)
+    if st and not st.far and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace
+        and not ext.cutscene_near() then -- (mod28: original, less the far copies; mod39: the story takes its actors)
+        return sdk.PreHookResult.SKIP_ORIGINAL
+    end
+    -- (mod37) an enemy handed to us, within 30 m of our player, alive: kept (see take_over). Not around a
+    -- cutscene, where the story takes its actors away.
+    local oid = id == nil and foes.own_ctl and foes.own_ctl[sdk.to_int64(args[2])]
+    local h = oid and foes.handed and foes.handed[oid]
+    if h and h.near and foes.owner[oid] == true and not foes.peer_dead[oid] and not ext.cutscene_near() then
+        if not h.kept_logged then
+            h.kept_logged = true
+            ext.dbg("enemy %s handed to us: kept up (our game wanted it put away)", oid:sub(1, 8))
+        end
         return sdk.PreHookResult.SKIP_ORIGINAL
     end
 end
@@ -2276,6 +2575,10 @@ foes.kill_step = function(id, e, tries)
     end
     -- (mod31: back to the original) asleep here: woken, it dies on the next try
     if not go:call("get_UpdateSelf") then
+        -- (mod39) only near our player (its area loaded): a whole chapter's dead list woke enemies in
+        -- areas this game hadn't loaded (the crash the far copies had). Far, it dies when the game wakes it.
+        local d = foes.dist_me and foes.dist_me(e)
+        if d == nil or d > foes.FAR_IN then return tries, false end
         pcall(go.call, go, "set_UpdateSelf", true)
         return tries, false
     end
@@ -2310,7 +2613,14 @@ end
 -- and an enemy the partner killed where we weren't (not spawned here yet) came back alive
 foes.DEAD_FILE = "re9coop_partner_dead.json"
 foes.dead_store = function()
-    if me.chapter == "" then return end
+    local ch = foes.dead_ch or me.chapter -- (mod39) stored under its own chapter (called on a load too)
+    if ch == "" or next(foes.peer_dead or {}) == nil then return end
+    do -- (mod41) the signature first: the file is read only when something changed
+        local ids0 = {}
+        for id in pairs(foes.peer_dead) do ids0[#ids0 + 1] = id end
+        table.sort(ids0)
+        if ch .. ":" .. table.concat(ids0, ",") == foes.dead_sig then return end
+    end
     local okr, sr = pcall(fs.read, foes.DEAD_FILE)
     local okj, d = pcall(json.load_string, okr and sr or "")
     d = (okj and type(d) == "table") and d or {}
@@ -2319,11 +2629,23 @@ foes.dead_store = function()
     local ids = {}
     for id in pairs(foes.peer_dead or {}) do ids[#ids + 1] = id end
     table.sort(ids)
-    local sig = me.chapter .. ":" .. table.concat(ids, ",")
+    local sig = ch .. ":" .. table.concat(ids, ",")
     if sig == foes.dead_sig then return end
     foes.dead_sig = sig
-    d[me.chapter] = { t = now_s, ids = ids }
+    d[ch] = { t = now_s, ids = ids }
     pcall(fs.write, foes.DEAD_FILE, json.dump_string(d))
+end
+foes.dead_clear = function()
+    foes.peer_dead, foes.peer_killed, foes.peer_kill_tries, foes.peer_kill_t = {}, {}, {}, {}
+    foes.dead_sig = nil
+    local ch = foes.dead_ch or me.chapter
+    local okr, sr = pcall(fs.read, foes.DEAD_FILE)
+    local okj, d = pcall(json.load_string, okr and sr or "")
+    if okj and type(d) == "table" and d[ch] then
+        d[ch] = nil
+        pcall(fs.write, foes.DEAD_FILE, json.dump_string(d))
+    end
+    ext.dbg("our player died: the partner's saved kills for %s dropped (the retry brings them back)", tostring(ch))
 end
 foes.dead_load = function()
     local okr, sr = pcall(fs.read, foes.DEAD_FILE)
@@ -2343,6 +2665,7 @@ local function enemies_tick(t_now)
     -- (mod31) the partner's dead of this chapter come back after a load; the list is kept every 5 s
     if foes.dead_loaded ~= me.chapter and me.chapter ~= "" then
         foes.dead_loaded = me.chapter
+        foes.dead_ch = me.chapter -- (mod39) the chapter the list belongs to
         local okn, n = pcall(foes.dead_load)
         if okn and n > 0 then ext.dbg("%d enemies the partner killed here come back as dead", n) end
     end
@@ -2350,6 +2673,7 @@ local function enemies_tick(t_now)
         foes.dead_store_t = t_now + 5
         pcall(foes.dead_store)
     end
+    pcall(foes.handed_tick, t_now) -- (mod37)
     local cm = character_manager()
     local rt = peer_render_time(t_now)
     local ok_my, my_pos = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
@@ -2392,7 +2716,13 @@ local function enemies_tick(t_now)
                 pup = nil
             end
             if fresh and st.flags & F_SPAWNED ~= 0 then
-                if not spawned and t_now >= (st.next_spawn or 0) then
+                -- (mod39) never respawned once dead here: the owner is told instead
+                if not spawned and (foes.dead[id] or foes.peer_dead[id]) then
+                    if foes.dead[id] and st.owner_id and t_now >= (st.dead_tell_t or 0) then
+                        st.dead_tell_t = t_now + 2
+                        send_ctrl(string.pack("<Bs1Hs1", MSG.ENEMIES_DEAD, me.chapter, 1, id), st.owner_id)
+                    end
+                elseif not spawned and t_now >= (st.next_spawn or 0) then
                     -- a never-spawned enemy needs requestSpawn, one that was put away needs requestResume
                     st.next_spawn = t_now + 1.5
                     st.tries = (st.tries or 0) + 1
@@ -2403,10 +2733,25 @@ local function enemies_tick(t_now)
                         ext.spawn_by_param(id, e, st)
                     end
                 end
-            elseif not fresh and (pup or spawned) and not (st.flags & F_DEAD ~= 0 and ext.cutscene_near()) then
+            -- (mod37) put away after 2.5 s without the owner's stream (was 1 s): the owner stops sending the
+            -- moment it hands the enemy to us, and if the hand-over message came later our copy was put
+            -- away first - gone here, handed back
+            elseif foes.arbiter and not fresh and spawned and not st.far and st.chapter == me.chapter
+                and st.flags & F_DEAD == 0 and t_now - st.last > 2.5
+                and (st.owner_id == nil or peers[st.owner_id] == nil or t_now - (peers[st.owner_id].last or 0) > 2.5) then
+                -- (mod43) its owner went silent (connection lost): the host runs it, with the health it had,
+                -- instead of putting it away - the guest's zombies (a boss!) vanished mid-fight
+                foes.assigned[id] = "HOST"
+                set_owner(id, true)
+                ext.dbg("enemy %s %s: its owner went silent, the host runs it", id:sub(1, 8), tostring(st.kind))
+            elseif not fresh and (pup or spawned) and (st.far or st.chapter ~= me.chapter or t_now - st.last > 2.5)
+                and not (st.flags & F_DEAD ~= 0 and ext.cutscene_near()) then
                 local ctl = spawn_control(e)
                 if ctl then ctl_request(ctl, st.flags & F_DEAD ~= 0 and "requestKill" or "requestSuspend") end
-                release_puppet(id, ctl == nil) -- (modified build) not put away: its AI back, not left a husk
+                -- (mod39) not put away (no spawn control): kept a hidden copy, not given its AI back - that
+                -- made a second zombie here, hunting us, that the partner never saw
+                if ctl == nil and pup then pcall(pup.go.call, pup.go, "set_DrawSelf", false) end
+                release_puppet(id, false)
             end
         end
         if t_now - st.last > 10 then foes.states[id] = nil end
@@ -2429,11 +2774,14 @@ local function enemies_tick(t_now)
         local considered = foes.test == nil or id == foes.test.dst
         if considered and e.ctx:call("get_IsSpawn") then
             if foes.owner[id] == nil and foes.test == nil then foes.owner[id] = true end
+            if foes.owner[id] == true and foes.hidden and foes.hidden[id] and foes.puppets[id] == nil then foes.unhide(id, e) end
             local st = foes.states[id]
             if foes.owner[id] == false and not e.ctx:call("get_IsDead") and not foes.peer_dead[id]
                 and not (st and st.flags & F_DEAD ~= 0) and not (st and st.far) then -- (far: put away above)
                 local boss = foes.bosses[e.kind] == true
-                if foes.puppets[id] == nil then
+                -- (mod41) not with the owner's stream stale (the states loop lets it go: made and let go
+                -- again every frame otherwise, for an enemy without a spawn control)
+                if foes.puppets[id] == nil and not (st and t_now - st.last > 2.5) then
                     puppetize(id, e, st ~= nil and t_now - st.last < (boss and 2.5 or 1.2) and st.flags & F_SPAWNED ~= 0)
                 end
                 local orphan_limit = boss and 8.0 or 3.0
@@ -2442,7 +2790,9 @@ local function enemies_tick(t_now)
                     if t_now - e.orphan_since > orphan_limit then
                         local ctl = spawn_control(e)
                         if ctl then ctl_request(ctl, "requestSuspend") end
-                        release_puppet(id, ctl == nil)
+                        local pup_o = foes.puppets[id]
+                        if ctl == nil and pup_o then pcall(pup_o.go.call, pup_o.go, "set_DrawSelf", false) end -- (mod39)
+                        release_puppet(id, false)
                         e.orphan_since = t_now + 3
                     end
                 else
@@ -2453,6 +2803,11 @@ local function enemies_tick(t_now)
     end
     local count = 0
     for id, pup in pairs(foes.puppets) do
+      -- (mod39) its context gone or made again: let go without touching the old object (it may be freed),
+      -- and the new one is made a copy again
+      if foes.index[id] ~= pup.e then
+        release_puppet(id, false)
+      else
         count = count + 1
         local st = foes.states[id]
         local boss = foes.bosses[pup.kind] == true
@@ -2489,6 +2844,7 @@ local function enemies_tick(t_now)
                 end
             end
         end
+      end
     end
     foes.stats.puppets = count
 end
@@ -2558,6 +2914,7 @@ local function enemies_session(st_net)
         foes.active, foes.peer_id = active, peer_id
         say("shared enemies: %s", active and (foes.test and "test" or (arbiter and "on (you decide who runs each enemy)" or "on")) or "off")
     elseif key ~= foes.chapter_key then
+        foes.next_full_owners = 0 -- (mod39) who runs what, to whoever just came back
         -- Clear stale presence / skeleton caches for peers that left this chapter
         for pid in pairs(foes.presence) do
             if not cpeers[pid] then foes.presence[pid] = nil end
@@ -5447,7 +5804,10 @@ local function join_merge(key, inv, entries, from)
     end
     -- a guest in a co-op playthrough takes the owner's box as it is: what the new game put in theirs
     -- (a chapter's starting things) goes, nothing goes back
-    if ext.fresh and ext.fresh.active then
+    -- (mod43) only on the first merge after a load: on a rejoin mid-play it deleted what the guest had put
+    -- in the box for both players
+    if ext.fresh and ext.fresh.active and ext.fresh.box_join_load ~= me.loaded_at then
+        ext.fresh.box_join_load = me.loaded_at
         for _, x in ipairs(list) do
             if (mine[x.id] or 0) > 0 then
                 mine[x.id] = mine[x.id] - 1
@@ -5483,10 +5843,10 @@ box.late = function(t_now)
     -- used a box just now)
     local in_use = box_in_use(t_now) or t_now - (box.used_t or -10) < 10
     for key, inv in pairs(invs) do
-        local list, counts = read_box(inv)
+        local okb, list, counts = pcall(read_box, inv) -- (mod41) one unreadable box stopped all box sync
         local old = box.known[key]
-        box.known[key] = counts
-        if old and in_use then
+        if okb then box.known[key] = counts end
+        if okb and old and in_use then
             local ops = diff_ops(old, list, counts)
             if #ops > 0 then
                 send_ctrl(pack_box(key, FLAG_OPS, ops))
@@ -5888,7 +6248,15 @@ ext.cut_gui = function()
             cut.later = cut.later or {}
             cut.later[mr.id] = { id = mr.id, n = mr.n, label = mr.label, b = mr.b, pos = mr.pos, sent = mr.sent, chapter = me.chapter }
         end
-        if m and me.go and near and t - mr.at < 12 and t - mr.sent < 20 and not (mine and t - mine < cut.REPLAY_WINDOW) and current_event(m) ~= mr.id
+        -- (mod39) near, and another scene still playing here (back-to-back scenes, ours a few seconds behind):
+        -- it waits for it (up to 3 minutes) instead of being dropped for good
+        if m and me.go and near and m:call("get_IsPlayingCutScene") and current_event(m) ~= mr.id
+            and not (mine and t - mine < cut.REPLAY_WINDOW) and t - mr.sent < 180 then
+            mr.waited = true
+            cut.mirror, mr.at = mr, t + 0.5
+            return
+        end
+        if m and me.go and near and t - mr.at < 12 and t - mr.sent < (mr.waited and 185 or 20) and not (mine and t - mine < cut.REPLAY_WINDOW) and current_event(m) ~= mr.id
             and not m:call("get_IsPlayingCutScene") then
             cut.mirroring = true
             local ok = pcall(M_PLAY.call, M_PLAY, m, mr.id, mr.n, mr.label, mr.b, nil, nil)
@@ -5971,6 +6339,9 @@ end
 -- chapter they get the whole world again (story, gimmicks, box, recipes, our pickups here), as on a
 -- first join. (A rejoining guest got nothing: the owner still had them down as synced.)
 ext.on_peer_left = function(id)
+    -- (mod43) a partner who left and came back gets the full sync again (left set, it blocked every one
+    -- for the rest of the scene: no story, gimmicks or box for the rejoined guest)
+    sync.partner_stayed = false
     if gim.full_done_for == id then gim.full_done_for = nil end
     if gim.full_synced then gim.full_synced[id] = nil end
     if story.full_done_for == id then story.full_done_for = nil end
@@ -6023,6 +6394,9 @@ ext.loaded_ctrl = function(from, _, data)
         sync.partner_stayed = true
         return
     end
+    -- (mod39) the partner loaded: our dead list and who runs what again (its lists were cleared)
+    if foes.dead_sent_peers then foes.dead_sent_peers[from] = nil end
+    foes.next_full_owners = 0
     if now() - (me.loaded_at or -100) < 10 then return end -- we've just loaded too
     sync.resync_to = from
     sync.stats.resyncs = sync.stats.resyncs + 1
@@ -6246,8 +6620,12 @@ local function amount_data()
         local inv = (e:get_field("hashCode") or -1) >= 0 and e:get_field("value") or nil
         local k = inv and inv:get_field("_InventoryKey")
         if k and k:get_field("_BoardType") == 0 and not k:get_field("_IsTemporal") then
-            local st = (elements(inv:call("getPanelStates")) or {})[1]
-            if st then return st:call("deployAmountData") end
+            -- (mod39) an item stock (the first panel is often a gun: its data made no item - the gift the
+            -- partner dropped and we never saw), kept alive while the game uses it
+            for _, st in ipairs(elements(inv:call("getPanelStates")) or {}) do
+                local oka, a = pcall(st.call, st, "deployAmountData")
+                if oka and a and a:get_type_definition():get_full_name() == "app.ItemStockData" then return a:add_ref() end
+            end
         end
     end
     return nil
@@ -6257,7 +6635,10 @@ local function make_drop(item, count, x, y, z)
     local f = sdk.find_type_definition("app.ItemID"):get_field(item)
     local id = f and f:get_data(nil)
     local a = id and amount_data()
-    if a == nil then return end
+    if a == nil then
+        if id then say("couldn't make %s here (no item stock in your hands to copy)", tostring(item)) end -- (mod39)
+        return
+    end
     a:call("set_ItemID", id)
     pcall(a.set_field, a, "_Stock", count)
     local pos = ValueType.new(sdk.find_type_definition("via.Position"))
@@ -7181,10 +7562,14 @@ end
 local function pump_world()
     local outs = fresh.outs
     if outs == nil or #outs == 0 or net == nil then return end
+    -- (mod42) the world waits while other messages wait to be sent again (it was what filled the queue)
+    if #(ext.ctrl_retry or {}) > 0 then return end
     local t = now()
     for i = #outs, 1, -1 do
         local o = outs[i]
-        if t >= (o.next_t or 0) then
+        if peers[o.to] == nil then
+            table.remove(outs, i) -- (mod42) the partner left: not sent on to nobody
+        elseif t >= (o.next_t or 0) then
             local cs = peer_conn_state(o.to)
             if not ((cs == 1 or cs == 2) and t - (o.t0 or t) < 15) then
                 local c = o.chunks[o.next]
@@ -7194,8 +7579,8 @@ local function pump_world()
                         (o.waits or 0) > 0 and string.format("; Steam's queue was full %d times", o.waits) or "")
                 else
                     local n = net.send(string.pack("<BI2I2I2s4", MSG.WORLD, o.tag, o.next, #o.chunks, c), true, CH_CTRL, o.to)
-                    if (n or 0) <= 0 then o.waits = (o.waits or 0) + 1 o.next_t = t + 0.05
-                    else o.next = o.next + 1 o.next_t = t + 0.03 end
+                    if (n or 0) <= 0 then o.waits = (o.waits or 0) + 1 o.next_t = t + 0.5 -- (mod42) backs off
+                    else o.next = o.next + 1 o.next_t = t + 0.06 end -- (mod42) ~270 KB/s, room for the rest
                 end
             end
         end
@@ -7457,6 +7842,7 @@ local function apply_kit(kit)
             fresh.key_base = base
         end
     end
+    fresh.kit_applied_t = now() -- (mod39) the key share takes its baseline again
     return n
 end
 
@@ -7552,8 +7938,16 @@ ext.keys_gui = function()
     local t = now()
     if t < sh.next then return end
     sh.next = t + 1
-    if me.go == nil or not world_shared() then return end
+    -- (mod43) the baseline goes while not shared: keys picked up alone were sent on coming back, into the
+    -- partner's hands without the pickup (the scene never started)
+    if me.go == nil or not world_shared() then sh.base = nil return end
     if sh.chapter ~= me.chapter then sh.chapter, sh.base, sh.want = me.chapter, nil, {} end
+    -- (mod39) and after a load (keys back from a reload) or once our kit is restored: those keys aren't
+    -- new, and sent they put a key in the partner's hands without its pickup (scene never started)
+    if sh.loaded ~= me.loaded_at or sh.kit_t ~= fresh.kit_applied_t then
+        sh.loaded, sh.kit_t, sh.base = me.loaded_at, fresh.kit_applied_t, nil
+    end
+    if ext.settled and not ext.settled() then return end
     local cur = key_panels()
     local base = sh.base
     if base == nil then
@@ -7778,6 +8172,9 @@ do
                 if fresh.world then
                     hook_restores()
                     fresh.world_on, fresh.subs, fresh.phase, fresh.t, fresh.load_go = true, 0, "loading_world", now(), me.go_addr
+                    -- (mod42) counted from 0 for this load: after a few game overs the handlers went past their
+                    -- count and loaded the guest's own save (wrong place, frozen)
+                    fresh.restored, fresh.restore_n, fresh.own_keys = {}, {}, nil
                     say("loading the host's world again")
                     local g = guest_session()
                     if g then send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_WORLD), g.owner) end
@@ -7914,6 +8311,12 @@ ext.fresh_ctrl = function(from, kind, data)
         -- the lobby owner tells a guest where to start, or gives them a copy of what it carries
         if not ((st and st.is_host) or _G.re9coop_test_owner) or me.go == nil then return end -- (dev bridge: test_owner)
         local _, what = string.unpack("<BB", data)
+        -- (mod42) not while our own game is still loading (chapter unknown, the save handlers mid-restore:
+        -- the guest got a half-built world or chapter ""). The guest asks again every few seconds.
+        if (what == PLAY_START or what == PLAY_WORLD)
+            and (me.chapter == "" or now() - (me.loaded_at or 0) < 5 or (in_cutscene and in_cutscene())) then
+            return
+        end
         if what == PLAY_START then
             if ext.on_peer_left then ext.on_peer_left(from) end -- a new game there: our whole world again
             local dm = sdk.get_managed_singleton("app.GameDifficultyManager")
@@ -7957,6 +8360,7 @@ ext.fresh_ctrl = function(from, kind, data)
             pt = { tag = tag, total = total, got = 0, chunks = {} }
             fresh.parts = pt
         end
+        pt.last_t = now() -- (mod42) still coming: not asked for again
         if pt.chunks[idx] == nil then
             pt.chunks[idx], pt.got = chunk, pt.got + 1
             if pt.got == 1 then say("the host's world is coming (%d pieces)", pt.total) end
@@ -7982,6 +8386,11 @@ ext.fresh_ctrl = function(from, kind, data)
             -- children linked by set_field (which counts nothing), freed while the restored game used
             -- them -> crashes a while after each host save. A little memory each save instead.
             fresh.world_hist = fresh.world_hist or {}
+            -- (mod42) a load reading the current world: the new one waits until it's done (one load mixed two)
+            if fresh.world_on and fresh.world then
+                fresh.world_next = { roots = roots, objs = objs }
+                return
+            end
             if fresh.world_objs then fresh.world_hist[#fresh.world_hist + 1] = fresh.world_objs end
             fresh.world, fresh.world_objs = roots, objs
             if #missing > 0 then say("the host's world: %d objects this game doesn't know", #missing) end
@@ -8073,6 +8482,11 @@ ext.fresh_late = function(t_now)
         and (me.go_addr ~= fresh.load_go or t_now - fresh.t > 25) then
         fresh.world_on = false
         fresh.phase, fresh.t = "arrived", t_now
+        if fresh.world_next then -- (mod42) the world that came during the load
+            fresh.world_hist = fresh.world_hist or {}
+            if fresh.world_objs then fresh.world_hist[#fresh.world_hist + 1] = fresh.world_objs end
+            fresh.world, fresh.world_objs, fresh.world_next = fresh.world_next.roots, fresh.world_next.objs, nil
+        end
         ext.world_tries = nil
         say("in the host's world (%d parts of it loaded)", fresh.subs)
         log.info(TAG .. "restored: " .. table.concat(fresh.restored or {}, ", "))
@@ -8089,7 +8503,8 @@ ext.fresh_late = function(t_now)
     end
     -- (mod11) no world yet: ask again every 30 s and wait at the menu. The original started a new game in
     -- the host's chapter here: the guest came up far away, frozen, without the host's progress.
-    if fresh.phase == "await_world" and t_now - fresh.t > 60 and t_now - (fresh.reask_t or 0) > 30 then
+    if fresh.phase == "await_world" and t_now - fresh.t > 60 and t_now - (fresh.reask_t or 0) > 30
+        and not (fresh.parts and t_now - (fresh.parts.last_t or 0) < 30) then -- (mod42) a slow one restarted forever
         fresh.reask_t = t_now
         local g = guest_session()
         if g then send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_WORLD), g.owner) end
@@ -8157,10 +8572,27 @@ ext.fresh_late = function(t_now)
         if fresh.active and fresh.phase == "playing" and fresh.left_t == nil then
             fresh.left_t = t_now
             store_kit("you left the session")
+        elseif fresh.active and fresh.phase == "playing" and t_now >= (fresh.away_store_t or 0) then
+            fresh.away_store_t = t_now + 5 -- (mod43) still kept while away (a crash lost what came after)
+            pcall(store_kit, "away")
         end
         if fresh.phase == "asked" or fresh.phase == "await_world" or fresh.phase == "gave_up" then fresh.phase = nil end
         ext.world_tries = nil
         return
+    end
+    -- (mod43) back after being away: the host's world as it is now (the one we had was from before: a game
+    -- over would load that). Asked again after 15 s if nothing came (the host may have been loading).
+    if fresh.left_t and fresh.active and me.go then
+        fresh.world_ask = { t = t_now + 3, n = 0 }
+    end
+    local wa = fresh.world_ask
+    if wa and t_now >= wa.t then
+        if wa.n >= 2 or (fresh.parts and fresh.parts.got > 0) then
+            fresh.world_ask = nil
+        else
+            wa.n, wa.t = wa.n + 1, t_now + 15
+            send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_WORLD), st.owner)
+        end
     end
     fresh.left_t = nil
     if me.go == nil then
@@ -8555,7 +8987,11 @@ local function report(ours, theirs, from, why)
                 nf = nf + 1
             end
         end
-        if cfg.gimmick_sync and gim.resend then ng = gim.resend(from, c.gim_ids or {}) end
+        -- (mod39) not while the partner's changes wait in our queue (a scene, an interaction, a load): the
+        -- difference was theirs not yet applied here, and our old state locked their door again (key gone)
+        local gim_calm = #(gim.queue or {}) == 0 and next(gim.absent or {}) == nil
+            and not (ext.settled and not ext.settled()) and not (ext.player_busy and ext.player_busy())
+        if cfg.gimmick_sync and gim.resend and gim_calm then ng = gim.resend(from, c.gim_ids or {}) end
         -- (mod34) enemies dead here and alive there: the guest's copy is killed (the host's world is the
         -- one that counts). A zombie the guest still saw and fought after the host's game had it dead.
         local dead_ids = {}
@@ -8570,6 +9006,19 @@ local function report(ours, theirs, from, why)
             ng = ng + #dead_ids
             say("sync check: told your partner %d enemy(ies) are dead", #dead_ids)
         end
+        -- (mod37) and the other way: dead in the guest's game, alive here, dies here (the host's world is
+        -- the one saved: a zombie the guest killed where the host's copy missed the kill came back later)
+        local back = 0
+        for id, g in pairs(theirs.foes or {}) do
+            local f = (ours.foes or {})[id]
+            if g.d == 1 and f and f.d ~= 1 then
+                -- also one killed here before that got up again (its kill counted as done)
+                foes.peer_dead[id] = true
+                foes.peer_killed[id], foes.peer_kill_tries[id], foes.peer_kill_t[id] = nil, nil, nil
+                back = back + 1
+            end
+        end
+        if back > 0 then say("sync check: killing %d enemy(ies) here that your partner killed", back) end
         if nf + ng > 0 then
             check.repairs = (check.repairs or 0) + 1
             say("sync check: sent your partner %d story step(s) and %d gimmick state(s) to catch up", nf, ng)
@@ -9223,6 +9672,7 @@ end
 -- die the game's way (game over)
 local function die()
     life.down_since, me.down, life.dead, me.dead = nil, false, true, true
+    life.dead_t = now() -- (mod39) the "back alive" check waits 5 s
     set_nodeath(false)
     local hp = life.hp
     pcall(hp.call, hp, "set_Invincible", false)
@@ -9291,12 +9741,27 @@ ext.life_tick = function(t_now)
     local hp = me.pc and me.pc:call("get_HitPoint")
     local addr = hp and hp:get_address() or 0
     if addr ~= life.hp_addr then -- a new player object (load, chapter, game over)
+        -- (mod41) back after our death (a retry from a checkpoint): the enemies come back with the world,
+        -- the partner's kills kept in the file would kill them again on sight
+        if life.dead and hp ~= nil and foes.dead_clear then pcall(foes.dead_clear) end
+        -- (mod41) the same HitPoint can come back (a retry): our no-death / invincibility off on it, or a
+        -- player who was down stayed unkillable (set_nodeath(false) skipped it: "already off")
+        if hp ~= nil then
+            pcall(function() hp:call("get_NoDeath"):call("clear(System.String)", LABEL) end)
+            if me.down then pcall(hp.call, hp, "set_Invincible", false) end
+        end
         life.hp, life.hp_addr, life.nodeath, life.dead, me.dead = hp, addr, false, false, false
         life.down_since, life.grab, life.end_grab, me.down, me.grabbed = nil, nil, false, false, false
+    end
+    -- (mod39) the same player brought back (a retry on the same object): not dead any more
+    if hp and life.dead and not hp:call("get_IsDead") and (hp:call("get_CurrentHitPoint") or 0) > 0
+        and t_now - (life.dead_t or -100) > 5 then
+        life.dead, me.dead = false, false
     end
     if hp == nil or life.dead then return end
     if hp:call("get_IsDead") or (life.down_since == nil and (hp:call("get_CurrentHitPoint") or 0) <= 0) then
         life.dead, me.down, me.dead = true, false, true -- died some other way (a fall, a scripted death)
+        life.dead_t = t_now
         set_nodeath(false)
         return
     end
@@ -9324,8 +9789,12 @@ ext.life_tick = function(t_now)
         end
         if cfg.respawn_at_partner and stand_p ~= nil and t_now - life.down_since > life.come_to_after then
             life.come_to(t_now)
-        elseif t_now - life.down_since > BLEED_OUT or (life.alone_since and t_now - life.alone_since > PARTNER_GONE)
-            or (life.both_since and t_now - life.both_since > 3) then
+        elseif life.alone_since and t_now - life.alone_since > PARTNER_GONE and t_now - life.down_since <= BLEED_OUT then
+            -- (mod43) the partner gone (disconnected, a load screen): we get up with a little health instead
+            -- of a game over (it reloaded the host's last save: progress lost for both)
+            get_up(t_now, 0.35)
+            say("your partner is gone: you got up on your own")
+        elseif t_now - life.down_since > BLEED_OUT or (life.both_since and t_now - life.both_since > 3) then
             die()
         end
     end
@@ -9383,6 +9852,14 @@ end
 
 -- inside the game's GUI update: end a grab & update native GuiInteractIcon
 ext.life_gui = function()
+    if life.ic_stale then -- (mod41)
+        local st_h = life.ic_stale
+        life.ic_stale = nil
+        pcall(function()
+            local vc = sdk.get_managed_singleton("app.GuiManager"):call("get_InteractIcon"):call("get_ViewController")
+            vc:call("close(app.GuiInteractIconHandle)", st_h)
+        end)
+    end
     if life.end_grab and life.grab then
         life.end_grab = false
         pcall(life.grab.ctl.call, life.grab.ctl, "forceEndGrapple(System.Boolean)", false)
@@ -9467,6 +9944,18 @@ local function set_loopback(v)
 end
 
 local function sync_members(st, t_now)
+    -- (mod43) a partner back after a gap: messages Steam dropped meanwhile are covered by sending this
+    -- chapter again (story forward only, gimmicks, box, dead enemies, who runs which enemy)
+    if st.is_host then
+        for id, p in pairs(peers) do
+            if p.gap_back and id ~= LOOPBACK_ID then
+                p.gap_back = nil
+                if ext.on_peer_left then pcall(ext.on_peer_left, id) end
+                foes.next_full_owners = 0
+                say("%s is back after a gap: sending them this chapter again", p.name or id)
+            end
+        end
+    end
     local ids = {}
     for _, m in ipairs(st.members or {}) do
         if m.id ~= st.me then ids[#ids + 1] = m.id end
@@ -9550,10 +10039,37 @@ local function tick_session(t_now)
         session.next_fail_log = t_now + 5
         say("Steam send refused (%d total, last EResult %d)", st.send_fail, st.last_send_err or 0)
     end
+    -- (mod43) the host's game gone (crash, connection lost, Leave): Steam makes us the lobby's owner. We
+    -- took that as being the host: our world became the one that counts, our id was saved as the last
+    -- host, and we sat in the abandoned lobby while the host came back in a new one - never together
+    -- again. Now: the session is left (not "Leave": reconnecting looks for the real host, 15 minutes),
+    -- nothing of it is saved as ours. A host that pressed Leave ends it.
+    if st.state == "in_lobby" and not st.direct then
+        if not st.is_host and st.owner ~= "" and st.owner ~= st.me then
+            session.guest_of = { id = st.owner, lobby = st.lobby }
+        elseif st.is_host and session.guest_of and session.guest_of.lobby == st.lobby and session.guest_of.id ~= st.me then
+            local hid = session.guest_of.id
+            session.guest_of, session.last_owner = nil, nil
+            local bye = ext.last_bye
+            if bye and bye.id == hid and now() - bye.t < 30 then
+                session.left = true
+                say("the host ended the co-op session")
+            else
+                session.host_lost = { id = hid, t = t_now }
+                say("the host's game left the session: you are NOT the host now - waiting for it to come back")
+            end
+            net.leave()
+            return
+        end
+    end
     if st.state == "in_lobby" then
         if st.owner ~= "" and st.owner ~= session.last_owner then
             session.last_owner = st.owner
             say("lobby %s: host is %s%s", st.lobby, st.owner, st.is_host and " (you)" or "")
+        end
+        if session.host_lost and not st.is_host and st.owner ~= "" then -- (mod43) together again
+            if st.owner == session.host_lost.id then say("back with the host: its world counts again") end
+            session.host_lost = nil
         end
         session.conn_states = session.conn_states or {}
         local cnames = { [0] = "None", [1] = "Connecting", [2] = "FindingRoute", [3] = "Connected", [4] = "ClosedByPeer", [5] = "ProblemDetectedLocally" }
@@ -9602,7 +10118,8 @@ local function tick_session(t_now)
     elseif session.was_in and not busy then
         session.was_in = false
         if cfg.auto_rejoin and not session.left then
-            session.rj = { till = t_now + 180, next = t_now + 2, tries = 0 }
+            -- (mod43) a lost host gets 15 minutes (time to restart its game)
+            session.rj = { till = t_now + (session.host_lost and 900 or 180), next = t_now + 2, tries = 0 }
             say("the co-op session dropped: reconnecting...")
         end
     elseif session.rj == nil and not session.started and cfg.auto_rejoin and cfg.last_host ~= ""
@@ -9687,6 +10204,10 @@ local function tick_send(t_now)
             end
         end
     end
+    if t_now >= (me.next_gun_set or 0) then -- (mod40)
+        me.next_gun_set = t_now + 1
+        me.refresh_gun_set()
+    end
     if t_now >= me.next_weapon_check then
         me.next_weapon_check = t_now + 0.25
         local ok, mesh, mat, wgo, pj, px, py, pz, rw, rx, ry, rz = pcall(read_weapon, me.pc, me.go)
@@ -9694,6 +10215,9 @@ local function tick_send(t_now)
             local a = addr(wgo)
             if a ~= me.weapon_go_addr then
                 me.weapon_go_addr = a
+                -- (mod41) the gun set at once (the fallback shot sound's container lives with its gun)
+                me.refresh_gun_set()
+                if me.last_gun and not me.is_gun(me.last_gun.gun or 0) then me.last_gun = nil end
                 me.weapon_sc = wgo and wgo:call("getComponent(System.Type)", TYPE_SOUND) or nil
                 me.weapon_tr = wgo and wgo:call("get_Transform") or nil
             end
@@ -9744,15 +10268,21 @@ ext.scene_caches_reset = function()
     end
     if ext.npc_cache then ext.npc_cache.list, ext.npc_cache.t, ext.npc_cache.dbl = {}, 0, {} end
     if ext.ground then ext.ground.cc, ext.ground.cc_go = nil, 0 end
-    if ext.life then ext.life.ic_handle, ext.life.revive_next = nil, nil end
+    if ext.life then
+        -- (mod41) the scene stays (a re-detect): the icon is closed in the next GUI update, not left up
+        if me.redetect_same and not ext.unloading and ext.life.ic_handle then ext.life.ic_stale = ext.life.ic_handle end
+        ext.life.ic_handle, ext.life.revive_next = nil, nil
+    end
     if ext.mark_scene then pcall(ext.mark_scene) end
     if ext.lock_props then ext.lock_props.list = nil end
 end
 
 local function scene_leaving()
+    ext.unloading = true -- (mod41) the scene's objects are going: nothing is restored on them
     pcall(ext.scene_caches_reset) -- (modified build) also when our player was already gone
     if me.go ~= nil then
-        me.leaving = { addr = me.go_addr, till = now() + 60, joint = me.joints and me.joints[1] and me.joints[1]:get_address() or 0 }
+        -- (mod41) 15 s (was 60): a jump the game ignored left us frozen for the partner a whole minute
+        me.leaving = { addr = me.go_addr, till = now() + 15, joint = me.joints and me.joints[1] and me.joints[1]:get_address() or 0 }
         forget_player() -- on_player_lost: puppets destroyed, enemies / world / gimmicks / story / box reset
     end
     if ext.life then ext.life.hp, ext.life.hp_addr, ext.life.grab = nil, 0, nil end
@@ -9760,6 +10290,8 @@ local function scene_leaving()
     if ext.mark_scene then ext.mark_scene() end
     if ext.charsel_scene_leaving then ext.charsel_scene_leaving() end
     ext.jobs = {} -- the partner's door pushes, pickups and story steps were for the old scene
+    ext.unloading = nil
+    ext.give_list = nil -- (mod41) read from the old inventory
     collectgarbage("collect")
 end
 do
@@ -9934,7 +10466,10 @@ ext.should_block_game_save = function()
 end
 
 ext.charsel_chapter = function(fchap)
-    if cs.real_chapter and cs.real_chapter ~= "" then return cs.real_chapter end
+    -- (mod39) the story's chapter only while our character is swapped (its folder is the swap's). Always
+    -- returned, a player folder different from the first one seen re-detected our player every 0.5 s:
+    -- the partner's copy rebuilt (flicker), enemies / doors / story reset and the whole world re-sent.
+    if is_swapped() and cs.real_chapter and cs.real_chapter ~= "" then return cs.real_chapter end
     return fchap
 end
 me.charsel_chapter = ext.charsel_chapter
@@ -9943,6 +10478,8 @@ ext.charsel_on_player = function(m)
     if not cs.swapping and (cs.story_kind == nil or cs.real_chapter == nil) and m.kind ~= "" and m.kind ~= "?" then
         cs.story_kind = m.kind
         cs.real_chapter = m.chapter
+    elseif not cs.swapping and not is_swapped() and m.chapter ~= "" then
+        cs.real_chapter = m.chapter -- (mod39) kept current while not swapped
     end
 end
 me.charsel_on_player = ext.charsel_on_player
@@ -10231,7 +10768,7 @@ local function apply_perspective(force)
         cs.persp_applied = key
         -- (mod30) switched in the middle of play: the switch fades the screen out and, outside a load,
         -- nothing faded it back (the screen stayed black). Checked 4 s later and faded in if still dark.
-        cs.persp_fade_t = now() + 4
+        cs.persp_fade_t, cs.persp_fade_n = now() + 4, 0
     end
 end
 ext.apply_perspective = apply_perspective
@@ -10260,10 +10797,13 @@ ext.charsel_tick = function()
         apply_perspective(false)
     end
     if cs.persp_fade_t and now() >= cs.persp_fade_t then
-        cs.persp_fade_t = nil
+        -- (mod39) checked 3 times (4, 8, 12 s): a fade-out that started late stayed black
+        cs.persp_fade_n = (cs.persp_fade_n or 0) + 1
+        if cs.persp_fade_n < 3 then cs.persp_fade_t = now() + 4 else cs.persp_fade_t, cs.persp_fade_n = nil, 0 end
         pcall(function()
             local f = sdk.get_managed_singleton("app.FadeManager")
-            if me.go and f and f:call("isAnyFadeOut") and not (in_cutscene and in_cutscene()) then
+            if me.go and f and f:call("isAnyFadeOut") and not (in_cutscene and in_cutscene())
+                and not (ext.player_busy and ext.player_busy()) and not (ext.fade_busy and ext.fade_busy()) then
                 pcall(f.call, f, "clearAllFade", 0.3, "re9coop")
                 for t = 0, 8 do pcall(f.call, f, "requestFadeIn", t, 0.3, nil, nil) end
                 say("the screen stayed black after changing the view: faded it in")
@@ -11989,7 +12529,7 @@ re.on_draw_ui(function()
     c, v = imgui.checkbox("Go down instead of dying while your partner is with you", cfg.revive); if c then cfg.revive, changed = v, true end
     c, v = imgui.checkbox("Ammo, healing and materials: each player picks up their own", cfg.pickups_for_both); if c then cfg.pickups_for_both, changed = v, true end
     c, v = imgui.checkbox("Cutscenes: come to my partner and watch it together", cfg.cut_gather2 ~= false); if c then cfg.cut_gather2, changed = v, true end
-    c, v = imgui.checkbox("Enemies: the host runs them all (steadier)", cfg.host_enemies ~= false); if c then cfg.host_enemies, changed = v, true end
+    c, v = imgui.checkbox("Enemies: the host runs them all (zombies by the guest won't chase the guest)", cfg.host_runs_all == true); if c then cfg.host_runs_all, changed = v, true end
     c, v = imgui.checkbox("Name tags", cfg.nametags); if c then cfg.nametags, changed = v, true end
     c, v = imgui.checkbox("Partner HUD card (top-right)", cfg.partner_hud); if c then cfg.partner_hud, changed = v, true end
     c, v = imgui.checkbox("Co-op lobby on Main Menu", cfg.title_coop_menu)

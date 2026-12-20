@@ -50,7 +50,53 @@
 > - **Corrección automática / Auto-correction (mod34):** el chequeo de sincronización corre cada 90 s (antes 5 min) y además corrige los zombis: los muertos en el juego del host mueren en el del invitado.
 > - **Dar objetos / Give items (mod35):** "Give to partner (from here)" en el menú del mod (Insert), por si la opción no aparece en el inventario del juego; el log anota por qué no aparece.
 > - **Regalos visibles / Gifts seen by both (mod36):** lo que das al compañero ahora aparece también en su juego (antes solo lo veía quien lo daba) y desaparece de los dos pisos cuando alguien lo agarra.
-> - **Versión:** `0.17.2-mod36`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Enemigos estables / Steady enemies (mod37):**
+>   - Vuelve el reparto por cercanía (mod32 queda como opción, apagada): la IA de un zombi solo persigue al jugador del juego que lo controla. Un enemigo nuevo empieza siendo del host; pasa al invitado solo cuando está 6 m más cerca de él.
+>   - Un enemigo que recibís de tu compañero ya no lo guarda ni lo duerme tu juego mientras estés a menos de 30 m (era el "guest gone": desaparecía y volvía al host cada pocos segundos).
+>   - Una copia oculta que pasa a ser tuya vuelve a verse (zombis invisibles que pegaban).
+>   - La copia espera 2,5 s sin datos del dueño antes de guardarse (antes 1 s, cortaba los traspasos).
+>   - El reporte de presencia manda primero los más cercanos y los propios, hasta 120.
+>   - El chequeo de sincronización también mata en el host los zombis que el invitado mató.
+>   - **Bug del original:** un zombi que aparecía en los dos juegos a la vez (al entrar juntos a una sala o tras una pantalla de carga) quedaba controlado por los dos: dos zombis distintos, uno en cada juego. Ahora el host le avisa siempre al invitado de quién es cada enemigo.
+> - **Daño compartido / Shared damage (mod38):** un golpe que llega cuando el enemigo acaba de cambiar de dueño se pasa al nuevo dueño (antes se perdía); hasta 256 golpes por cuadro (antes 64, una escopeta contra un grupo pasaba el límite).
+> - **Revisión a fondo / Hardening (mod39):**
+>   - Enemigos sin control de aparición (oleadas, scripts) ahora también son copia del compañero: antes cada juego corría su propio zombi.
+>   - Un enemigo que fue copia (oculto, sin IA) y pasa a ser tuyo recupera la IA y se ve; uno cuyo contexto se recrea vuelve a ser copia sin tocar el objeto viejo.
+>   - Un zombi muerto en tu juego no vuelve a aparecer por el stream del dueño (se le avisa al dueño que está muerto).
+>   - La lista de muertos se guarda antes de cada pantalla de carga y se reenvía cuando el compañero carga; quién controla qué se reenvía al volver.
+>   - Matar a distancia ya no despierta enemigos de zonas no cargadas (riesgo de crash); copias no se protegen durante escenas.
+>   - Un golpe en vuelo durante un traspaso llega al nuevo dueño; vida 0 desconocida ya no mata al recibir un enemigo.
+>   - El chequeo de sincronización no reenvía mecanismos mientras los cambios del compañero esperan aplicarse (cerraba de nuevo una puerta abierta con llave).
+>   - Una escena del compañero que llega mientras otra se reproduce espera (hasta 3 min) en vez de perderse.
+>   - Regalos: se copia un objeto real del inventario (antes a veces un arma) y no se libera antes de tiempo.
+>   - Llaves: tras una carga o al restaurar tu inventario no se mandan llaves viejas al compañero.
+>   - **Jugador re-detectado cada 0,5 s (visto en el log):** el capítulo "real" del cambio de personaje se usaba siempre; ahora solo con el personaje cambiado, y una re-detección del mismo objeto cada 5 s como máximo. Causaba parpadeo del compañero y reenvío de todo el mundo.
+>   - Sin crash por contenedores de sonido viejos tras una carga; articulaciones leídas de forma segura; el estado "muerto" se limpia si el juego te revive en el mismo objeto.
+> - **Disparos del compañero / Partner's shots (mod40):** se envían los disparos de cualquier pieza del arma (ametralladoras, primera persona), no solo de un objeto; y un arma que vos no tenés (sin sus sonidos cargados) suena con el disparo de tu arma en vez de quedar muda.
+> - **Segunda revisión a fondo / Hardening 2 (mod41):**
+>   - Al cambiar de cámara (el cuerpo se rearma) los zombis y NPCs copia recuperan su IA: quedaban congelados toda la escena. El ícono "Give a hand" se cierra en vez de quedar en pantalla.
+>   - Si el compañero se va, los zombis que eran copia ocultos vuelven a verse y a moverse.
+>   - Tras tu muerte y reintento, la lista guardada de muertes del compañero se borra (los enemigos vuelven con el mundo, ya no mueren solos).
+>   - El "no morir" y la invencibilidad se limpian si el juego reutiliza tu vida tras un reintento.
+>   - Un salto de capítulo que el juego ignora ya no te deja congelado 60 s para el compañero (15 s).
+>   - Una caja de objetos ilegible ya no frena toda la sincronización del baúl.
+>   - Menos trabajo por disparo del compañero, sonido de respaldo seguro al cambiar de arma, sin re-detección retenida con articulaciones viejas.
+> - **Red y entrada / Network & join (mod42):**
+>   - Los mensajes que deben llegar (puertas, objetos, historia, llaves, dueños y muertes de enemigos) se reintentan en orden si Steam los rechaza (cola llena mientras el host manda su mundo tras guardar). Antes se perdían para siempre.
+>   - El envío del mundo va más despacio, espera los reintentos y se corta si el compañero se fue.
+>   - Tras varios game over, el invitado ya no carga su propia partida por error (contadores de carga reiniciados).
+>   - Un mundo nuevo que llega durante una carga espera a que termine (no se mezclan dos).
+>   - El host no manda su mundo mientras todavía está cargando.
+>   - Un mundo lento ya no se reinicia para siempre.
+>   - Versión distinta entre jugadores: aviso rojo en pantalla.
+> - **Desconexiones / Disconnects (mod43):**
+>   - **Se cae el host:** el invitado ya no se convierte en host (antes guardaba su id como host y se quedaba en el lobby abandonado mientras el host volvía en otro: nunca se reencontraban). Sale y busca al host real durante 15 min. Si el host apretó Leave, la sesión termina.
+>   - **Corte corto:** al volver tras más de 10 s sin datos, el host reenvía el capítulo (historia, mecanismos, baúl, muertos, dueños de enemigos).
+>   - **Enemigos del que se cortó:** el host los controla con la vida que tenían, en vez de guardarlos (zombis y bosses desaparecían en medio de la pelea).
+>   - **Caído y el compañero se va:** te levantás solo con poca vida, en vez de game over (que recargaba la última partida del host).
+>   - **Al volver:** se reciben de nuevo todas las sincronizaciones completas (antes quedaban bloqueadas toda la escena); el invitado pide el mundo actual del host; el baúl ya no borra lo que el invitado guardó; no se mandan llaves agarradas estando solo; el inventario se sigue guardando mientras estás desconectado.
+>   - La cola de reintentos se compacta sin perder mensajes.
+> - **Versión:** `0.17.2-mod43`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
