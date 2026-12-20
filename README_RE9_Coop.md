@@ -11,6 +11,10 @@
 > - **Enemigos / Enemies:** un enemigo que el compañero ya mató no se reasigna al otro jugador ni recupera su IA (seguía vivo y atacando en un solo juego); un aviso de muerte ya no se ignora durante un cambio de dueño.
 > - **Loot:** por defecto cada jugador tiene su propia copia de munición, curas, materiales y drops de enemigos (`pickups_for_both = true`); el enemigo sigue siendo uno solo para ambos.
 >
+> - **Enemigos (2):** un enemigo sin spawn control conocido ahora también muere en el juego del compañero (antes quedaba vivo en uno solo).
+> - **Crash (experimental):** se salta `LockOnTargetDriver.updateIgnorePlayerThrowingTargetFlags`, donde crasheaban ambos juegos (`c0000005` en `BitArrayApp.isTrue`) en zonas con la gritona.
+> - **Versión:** `0.17.2-mod1`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+>
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
 Online co-op mod (up to **4 players**) for **Resident Evil Requiem** (Steam) using Steam lobbies and Steam's peer-to-peer relay (`ISteamNetworkingMessages`). No port forwarding or VPN required.

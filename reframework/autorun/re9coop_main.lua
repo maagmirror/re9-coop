@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2"
+local VERSION = "0.17.2-mod1" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -1158,7 +1158,11 @@ local function on_ctrl(from, data)
     if kind == MSG_HELLO then
         local _, proto, ver, name = string.unpack("<BBs2s2", data)
         p.proto, p.name = proto, (from == LOOPBACK_ID) and ("Echo of " .. name) or name
-        if proto ~= PROTO then say("%s runs co-op %s (protocol %d, we have %d)", name, ver, proto, PROTO) end
+        if proto ~= PROTO then say("%s runs co-op %s (protocol %d, we have %d)", name, ver, proto, PROTO)
+        elseif ver ~= VERSION and from ~= LOOPBACK_ID then
+            -- same protocol, other build: the modified fixes only work when both run the same file
+            say("WARNING: %s runs co-op %s, we have %s: use the same re9coop_main.lua", name, ver, VERSION)
+        end
     elseif kind == MSG_APPEAR then
         local ok, a = pcall(read_appear, data)
         if not ok then return end
@@ -2035,6 +2039,23 @@ local T_SPAWN_BASE = sdk.find_type_definition("app.CharacterSpawnParamBase")
 sdk.hook(T_SPAWN_BASE:get_method("requestSuspend()"), guard_suspend, nil)
 sdk.hook(T_SPAWN_BASE:get_method("requestSuspend(app.ContextID)"), guard_suspend, nil)
 
+-- Crash guard (modified build). Both games crashed (c0000005) in LockOnTargetDriver.onUpdateScanPhase ->
+-- updateIgnorePlayerThrowingTargetFlags -> BitArrayApp.isTrue on a null array (RCX 0x140), in an area
+-- with a screamer, and 15 s after the partner left (their character taken away). That update only
+-- marks players being thrown as targets to ignore; skipped, an enemy may still pick a player in a throw
+-- as its target. Untested guess: if crashes go on, the log's call stack will show where.
+do
+    local td = sdk.find_type_definition("app.LockOnTargetDriver")
+    local n = 0
+    for _, m in ipairs(td and td:get_methods() or {}) do
+        if m:get_name() == "updateIgnorePlayerThrowingTargetFlags" then
+            sdk.hook(m, function() return sdk.PreHookResult.SKIP_ORIGINAL end, nil)
+            n = n + 1
+        end
+    end
+    ext.lockon_guard_hooks = n
+end
+
 local function sample(snaps, rt)
     local a, b = snaps[#snaps], snaps[#snaps]
     for i = #snaps - 1, 1, -1 do
@@ -2058,7 +2079,14 @@ foes.kill_step = function(id, e, tries)
     if e.ctx:call("get_IsDead") then return tries, true end
     local ctl = spawn_control(e)
     local go = ctl and ctl:call("getSpawnInstance")
-    if go == nil or not ctl:call("get_HasCompletedSpawn") then return tries, false end
+    if ctl and (go == nil or not ctl:call("get_HasCompletedSpawn")) then return tries, false end
+    -- no spawn control found for it (spawned by a wave / script, or its area's data not indexed): it
+    -- was never killed here and stayed up in this game while dead in the partner's. Its own GameObject.
+    if go == nil then
+        local okg, g = pcall(e.ctx.call, e.ctx, "get_GameObject")
+        go = okg and g or nil
+        if go == nil then return tries, false end
+    end
     if not go:call("get_UpdateSelf") then
         go:call("set_UpdateSelf", true)
         return tries, false
