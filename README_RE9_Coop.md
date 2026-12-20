@@ -24,7 +24,8 @@
 >   - Botones del menú Insert y Cargar / Nueva partida del lobby se ejecutan dentro del ciclo del juego.
 >   - Sonidos del cuerpo del compañero se reproducen en su posición (no pegados a su objeto); arma del compañero ya no escribe en articulaciones viejas; caché de articulaciones de enemigos expira a los 2 s; referencias de menú de inventario y de puertas retenidas.
 >   - Diagnóstico: `reframework/data/re9coop_debug.log` registra por qué una puerta deja de seguir al compañero y los intentos de matar enemigos que el compañero mató.
-> - **Versión:** `0.17.2-mod5`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Puzzles congelados / Frozen in puzzles (mod6):** el mod ya no "desbloquea" solo el control tras 30 s fuera de una transición (sacaba al jugador de puzzles largos, como los átomos, y quedaba congelado con los controles del puzzle en pantalla; ahora solo avisa a los 2 min). Los cambios de puzzles del compañero esperan a que termines tu interacción.
+> - **Versión:** `0.17.2-mod6`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

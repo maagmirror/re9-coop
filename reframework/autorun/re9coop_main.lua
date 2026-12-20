@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod5" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod6" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -4128,6 +4128,15 @@ end
 gim.gui_tick = function()
     if #gim.queue == 0 or not world_shared() then return end
     if ext.settled and not ext.settled() then return end -- (see the story's wait)
+    -- (modified build) the partner's gimmick changes wait while our player is in an interaction: written
+    -- into a puzzle we were solving (both at the atoms), it ended under us and left our player frozen with
+    -- its controls on screen. They're applied as soon as we're out (2 minutes at most).
+    if ext.player_busy and ext.player_busy() then
+        gim.busy_since = gim.busy_since or now()
+        if now() - gim.busy_since < 120 then return end
+    else
+        gim.busy_since = nil
+    end
     local queue = gim.queue
     gim.queue = {}
     for i, m in ipairs(queue) do
@@ -7145,6 +7154,20 @@ ext.fade_arm = function() fresh.fade_until = now() + 120 end
 
 ext.unlock_stuck_player = unlock_stuck_player
 
+-- (modified build) our player is in an interaction just now: a puzzle, an inspected item, a lock, a
+-- gimmick's own scene (the game locks the level's interact / pause or occupies the player)
+ext.player_busy = function()
+    if me.go == nil then return false end
+    local busy = false
+    pcall(function()
+        local lf = sdk.get_managed_singleton("app.LevelFlowManager")
+        if lf and (lf:call("get_IsLevelFlowInteractLock") or lf:call("get_IsLevelFlowPauseLock")) then busy = true return end
+        local up = me.go:call("getComponent(System.Type)", T_PLAYER_UPDATER)
+        if up and up:call("get_IsOccupiedByOther") then busy = true end
+    end)
+    return busy
+end
+
 -- Outside those 2 minutes the input lock is watched too, while the world is shared, with a longer wait:
 -- a partner's step (a fuse picked up, v0.16.1 tester in Chap3_10) can start a level flow here that locks
 -- our input until an interaction that only the partner's game had ends; the menu and the inventory still
@@ -7187,13 +7210,21 @@ local function fade_watch(t_now)
         if up then ok_o, occ = pcall(up.call, up, "get_IsOccupiedByOther") end
         if il or pl or (ok_o and occ) then
             fresh.lock_since = fresh.lock_since or t_now
-            if t_now - fresh.lock_since > (armed and 8 or 30) then
+            -- (modified build) unlocked by itself only right after a transition. Outside one, a long lock is
+            -- most often a puzzle or an inspected item being used (the atoms, a dial): unlocked after 30 s,
+            -- the player was taken out of it and stood frozen with the puzzle's controls still on screen.
+            -- There it only says how to get out (Insert -> Unstick my controls).
+            -- (stuck on arrival: the lock began in the first 20 s after our player appeared)
+            if armed and t_now - fresh.lock_since > 8 and fresh.lock_since - (me.loaded_at or 0) < 20 then
                 fresh.lock_since = nil
                 ext.later(unlock_stuck_player)
-                say(armed and "player input was stuck after transition: unlocked" or "player input was locked for 30 s outside a cutscene: unlocked")
+                say("player input was stuck after transition: unlocked")
+            elseif not armed and t_now - fresh.lock_since > 120 and not fresh.lock_hinted then
+                fresh.lock_hinted = true
+                say("your controls have been locked for 2 minutes: if you're stuck, Insert -> RE9 Co-op -> Unstick my controls")
             end
         else
-            fresh.lock_since = nil
+            fresh.lock_since, fresh.lock_hinted = nil, nil
         end
     else
         fresh.lock_since = nil
