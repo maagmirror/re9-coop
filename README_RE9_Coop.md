@@ -29,7 +29,9 @@
 > - **Unirse / Joining (mod8):** corregido un error de mod4: al arrancar desde el lobby el menú principal no se restauraba, el juego ignoraba el "Continuar" con el mundo del host y el invitado arrancaba de cero lejos y congelado.
 > - **Control bloqueado / Locked controls (mod9):** vuelve el desbloqueo automático del original (8 s tras una transición, 30 s fuera de ella) para bloqueos que no son tuyos (pasos de historia del compañero, unirse). Solo se respeta el bloqueo que empieza justo cuando usaste algo a menos de 4 m (tu puzzle u objeto).
 > - **Unirse sin arranque de cero / No fresh-start fallback (mod11):** si el mundo del host no llega o no carga, el invitado lo pide y lo carga de nuevo (hasta 5 veces) en vez de arrancar de cero en el capítulo (lejos y congelado). Si aun así no carga, se queda en el menú y avisa.
-> - **Versión:** `0.17.2-mod11`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Puertas con llave / Unlocked doors (mod12):** lo que el compañero abre o desbloquea en una zona que vos no tenés cargada (lejos) ya no se pierde: se guarda y se aplica cuando llegás. Antes la puerta seguía cerrada para el otro y había que teletransportarse.
+> - **Objetos clave / Key items (mod13):** un objeto clave (llave, objeto de puzzle) que agarra uno le llega también al otro. El inventario del invitado se guarda a los 5 s de cada cambio (antes cada 2 min), así una desconexión no lo pierde.
+> - **Versión:** `0.17.2-mod13`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

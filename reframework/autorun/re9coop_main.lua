@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod11" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod13" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -3733,7 +3733,9 @@ local function apply_gimmick(data, guest)
     for k in pairs(LOCAL_GIMMICK_STRUCTS) do if want[k] then return end end
     gimmick_contexts(now())
     local gc = gim.by_id[id]
-    if gc == nil then return end
+    -- (mod12) not loaded here (the partner is in another area): kept and applied when it loads. It was
+    -- dropped: a door the partner unlocked with a key stayed locked here when we got there.
+    if gc == nil then return "absent", id end
     local is_door_ctx = world.doors[id] ~= nil or want["app.structure.GmDoorData"] ~= nil
         or want["app.structure.GmDoubleDoorData"] ~= nil or want["app.structure.GmSlideDoorData"] ~= nil
     local sdc = gc:call("get_SDC")
@@ -4143,7 +4145,36 @@ gim.resend = function(pid, ids)
     return #q
 end
 
+gim.absent, gim.absent_trig = {}, {}
+-- (mod12) partner changes kept for gimmicks not loaded here: queued again once they are (every 2 s)
+gim.recheck_absent = function()
+    local t_now = now()
+    if t_now < (gim.absent_t or 0) or not world_shared() then return end
+    gim.absent_t = t_now + 2
+    if next(gim.absent) == nil and next(gim.absent_trig) == nil then return end
+    if ext.settled and not ext.settled() then return end
+    gimmick_contexts(t_now)
+    local delayed = {}
+    for id, m in pairs(gim.absent) do
+        if gim.by_id[id] then
+            gim.absent[id] = nil
+            gim.queue[#gim.queue + 1] = m
+        end
+    end
+    if next(gim.absent_trig) ~= nil then
+        local idx = trigger_index(t_now)
+        for key, m in pairs(gim.absent_trig) do
+            if idx.by_key[key] then
+                gim.absent_trig[key] = nil
+                delayed[#delayed + 1] = m -- after the data: the lock's count is set first
+            end
+        end
+    end
+    for _, m in ipairs(delayed) do gim.queue[#gim.queue + 1] = m end
+end
+
 gim.gui_tick = function()
+    pcall(gim.recheck_absent)
     if #gim.queue == 0 or not world_shared() then return end
     if ext.settled and not ext.settled() then return end -- (see the story's wait)
     -- (modified build) the partner's gimmick changes wait while our player is in an interaction: written
@@ -4164,8 +4195,10 @@ gim.gui_tick = function()
         end
         local ok, err
         if m.kind == MSG_GIMMICK then
-            ok, err = pcall(apply_gimmick, m.data, m.guest)
+            local id
+            ok, err, id = pcall(apply_gimmick, m.data, m.guest)
             if ok and err == "held" then gim.queue[#gim.queue + 1] = m end
+            if ok and err == "absent" and id then gim.absent[id] = m end -- the latest one wins
         elseif m.kind == MSG_GIMMICK_FLAGS then
             ok, err = pcall(apply_gimmick_flags, m.data)
         elseif m.kind == MSG.GIMMICK_TRIGGER then
@@ -4174,7 +4207,16 @@ gim.gui_tick = function()
             -- its data follows with the state sync)
             if ok and (err == "missing" or err == "wait") then
                 m.till = m.till or now() + 10
-                if now() < m.till then gim.queue[#gim.queue + 1] = m end
+                if now() < m.till then
+                    gim.queue[#gim.queue + 1] = m
+                elseif err == "missing" then
+                    -- (mod12) not loaded here: kept until its area loads (an unlock the partner did far away)
+                    local okk, _, cid, name = pcall(string.unpack, "<Bs1s1s1", m.data)
+                    if okk and cid then
+                        m.till = nil
+                        gim.absent_trig[cid .. "|" .. name] = m
+                    end
+                end
             end
         end
         if ok == false then say("gimmick error: %s", tostring(err)) end
@@ -4184,6 +4226,7 @@ end
 gimmick_reset = function()
     gim.sig, gim.sent_at, gim.applied_at, gim.contexts, gim.cursor, gim.out, gim.hold = {}, {}, {}, nil, 1, {}, {}
     gim.caught = {}
+    gim.absent, gim.absent_trig, gim.absent_t = {}, {}, nil
     gim.queue, gim.triggers, gim.trig_sent = {}, { by_addr = {}, by_key = {}, t = 0, chapter = "", forced = 0 }, {}
     gim.ids, gim.by_id = {}, {}
     gim.full_pending, gim.full_done_for, gim.full_synced, gim.full_queues, gim.flags_sent = nil, nil, {}, {}, { -1, -1 }
@@ -6933,7 +6976,9 @@ ext.keys_gui = function()
             end
         end
     end
-    local quiet = t - (world.picked_t or -100) > 5 and t - (box.used_t or -100) > 10 and t - (sh.added_t or -100) > 3
+    -- (mod13) a key item picked up goes to the partner too (it was only the story's): one player picked it
+    -- up, the connection dropped and neither had it after. Not one taken from the item box (it was ours).
+    local quiet = t - (box.used_t or -100) > 10 and t - (sh.added_t or -100) > 3
     for name, list in pairs(cur) do
         if #list > (base[name] or 0) and quiet and not sh.got[name] then
             sh.got[name] = true
@@ -6956,6 +7001,11 @@ local function store_kit(why)
     local ok, kit = pcall(read_kit)
     if not ok or next(kit) == nil then return end
     fresh.saved_t = now()
+    -- (mod13) written only when it changed (checked every 5 s, was every 2 minutes: a key item picked up
+    -- just before the connection dropped was gone after joining again)
+    local sig = json.dump_string(kit)
+    if sig == fresh.kit_sig and not why then return end
+    fresh.kit_sig = sig
     fs.write(kit_file(fresh.host), json.dump_string({ kit = kit, chapter = me.chapter, t = os.time() }))
     if why then say("your things in the co-op playthrough are kept (%s)", why) end
 end
@@ -7597,7 +7647,7 @@ ext.fresh_late = function(t_now)
             fresh.key_next = t_now + 2
             ext.later(function() pcall(fresh.dedupe_keys) end)
         end
-        if t_now - fresh.saved_t > 120 then pcall(store_kit) end
+        if t_now - fresh.saved_t > 5 then pcall(store_kit) end
     end
 end
 
