@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod14" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod15" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -4180,7 +4180,7 @@ gim.gui_tick = function()
     -- (modified build) the partner's gimmick changes wait while our player is in an interaction: written
     -- into a puzzle we were solving (both at the atoms), it ended under us and left our player frozen with
     -- its controls on screen. They're applied as soon as we're out (2 minutes at most).
-    if ext.player_busy and ext.player_busy() then
+    if (ext.player_busy and ext.player_busy()) or (in_cutscene and in_cutscene()) then
         gim.busy_since = gim.busy_since or now()
         if now() - gim.busy_since < 120 then return end
     else
@@ -4700,11 +4700,24 @@ end
 story_ctrl = function(from, kind, data)
     if not world_shared() or not cfg.story_sync then return end
     if kind ~= MSG_STORY and kind ~= MSG.STORY_FWD then return end
-    if ext.settled and not ext.settled() then
+    -- (mod15) also held while our player is in an interaction or a scene of its own (putting an item in,
+    -- a puzzle, a cutscene): a partner's step written into the flow that runs it moved the flow on under
+    -- the event, which never ended, and our player stood frozen. Applied once it's over (2 minutes at most).
+    if (ext.settled and not ext.settled()) or ext.story_hold() then
         if #story.wait < 4096 then story.wait[#story.wait + 1] = { data, from } end
         return
     end
     pcall(apply_story, data, from)
+end
+
+ext.story_hold = function()
+    local busy = (ext.player_busy and ext.player_busy()) or (in_cutscene and in_cutscene())
+    if not busy then
+        story.busy_since = nil
+        return false
+    end
+    story.busy_since = story.busy_since or now()
+    return now() - story.busy_since < 120
 end
 
 story_reset = function()
@@ -4756,7 +4769,7 @@ story_late = function(t_now)
             end
         end
     end
-    if #story.wait > 0 and (ext.settled == nil or ext.settled()) then
+    if #story.wait > 0 and (ext.settled == nil or ext.settled()) and not ext.story_hold() then
         local wait = story.wait
         story.wait = {}
         ext.later(function()

@@ -31,7 +31,8 @@
 > - **Unirse sin arranque de cero / No fresh-start fallback (mod11):** si el mundo del host no llega o no carga, el invitado lo pide y lo carga de nuevo (hasta 5 veces) en vez de arrancar de cero en el capítulo (lejos y congelado). Si aun así no carga, se queda en el menú y avisa.
 > - **Puertas con llave / Unlocked doors (mod12):** lo que el compañero abre o desbloquea en una zona que vos no tenés cargada (lejos) ya no se pierde: se guarda y se aplica cuando llegás. Antes la puerta seguía cerrada para el otro y había que teletransportarse.
 > - **Objetos clave / Key items (mod13):** un objeto clave (llave, objeto de puzzle) que agarra uno le llega también al otro. El inventario del invitado se guarda a los 5 s de cada cambio (antes cada 2 min), así una desconexión no lo pierde.
-> - **Versión:** `0.17.2-mod13`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Congelado al usar objetos / Frozen after placing items (mod14-15):** "Recover a lost key item" (deja el objeto a tus pies para agarrarlo). Los pasos de historia y cambios de objetos del compañero esperan mientras estás en una interacción o cinemática (antes movían la historia en medio del evento y quedabas congelado).
+> - **Versión:** `0.17.2-mod15`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
