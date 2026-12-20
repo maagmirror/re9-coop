@@ -33,8 +33,8 @@
 > - **Objetos clave / Key items (mod13):** un objeto clave (llave, objeto de puzzle) que agarra uno le llega también al otro. El inventario del invitado se guarda a los 5 s de cada cambio (antes cada 2 min), así una desconexión no lo pierde.
 > - **Congelado al usar objetos / Frozen after placing items (mod14-15):** "Recover a lost key item" (deja el objeto a tus pies para agarrarlo). Los pasos de historia y cambios de objetos del compañero esperan mientras estás en una interacción o cinemática (antes movían la historia en medio del evento y quedabas congelado).
 > - **Destrabar la historia / Unstick the story (mod15-16):** botones "Take my partner's story progress" (copia hacia adelante los pasos de historia del compañero) y "Play a cutscene again" (reproduce una cinemática que vio cualquiera de los dos y no se dio en tu juego; se guardan en `re9coop_cutscenes.json`).
-> - **Rehacer cerradura / Redo a lock (mod17):** "Redo a lock/slot next to me" vuelve a cerrar una cerradura o ranura cercana para usar el objeto de nuevo y que el juego haga su escena.
-> - **Versión:** `0.17.2-mod17`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Rehacer cerradura / Redo a lock (mod17):** "Redo a lock/slot next to me" vuelve a cerrar una cerradura o ranura cercana para usar el objeto de nuevo y que el juego haga su escena. "Open" lo deshace (mod18).
+> - **Versión:** `0.17.2-mod19`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

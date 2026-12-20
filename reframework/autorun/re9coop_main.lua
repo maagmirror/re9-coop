@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod17" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod19" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -3683,6 +3683,14 @@ ext.near_gimmicks = function()
             local d = (pos - mp):length()
             if d > 5 then return end
             local e = { gc = gc, id = context_id(gc), name = body:call("get_Name"), dist = d, fields = {} }
+            local okk, kind = pcall(function() return gc:get_type_definition():get_name() end)
+            e.kind = okk and kind or "?"
+            local okb, bt = pcall(function()
+                local door = body:call("getComponent(System.Type)", sdk.typeof("app.GmDoorV3"))
+                local dbl = body:call("getComponent(System.Type)", sdk.typeof("app.GmDoubleDoorV3"))
+                return (door or dbl) and "DOOR" or nil
+            end)
+            e.door = okb and bt == "DOOR"
             local list = gc:call("get_SDC"):get_field("_Structures")
             for i = 0, (list and list:call("get_Count") or 0) - 1 do
                 local x = list:call("get_Item", i)
@@ -3700,6 +3708,34 @@ ext.near_gimmicks = function()
     table.sort(out, function(a, b) return a.dist < b.dist end)
     return out
 end
+-- (mod18) open again: what "Lock again" closed (a door closed by mistake stayed locked)
+ext.unlock_gimmick = function(gc)
+    local id = context_id(gc)
+    local list = gc:call("get_SDC"):get_field("_Structures")
+    for i = 0, (list and list:call("get_Count") or 0) - 1 do
+        local x = list:call("get_Item", i)
+        local tn = x and x:get_type_definition():get_full_name() or ""
+        if tn == T_BASE_DATA then
+            pcall(x.set_field, x, "_IsLock", false)
+            pcall(x.set_field, x, "_IsDone", true)
+            pcall(x.set_field, x, "_IsInteractable", true)
+            pcall(x.set_field, x, "_IsOperable", true)
+            pcall(x.call, x, "onDirty")
+        elseif tn:find("LockData", 1, true) then
+            local okc, c = pcall(x.get_field, x, "_UnlockCount")
+            if okc and type(c) == "number" and c < 1 then pcall(x.set_field, x, "_UnlockCount", 1) end
+            pcall(x.call, x, "onDirty")
+        end
+    end
+    pcall(function()
+        local body = gc:call("get_BodyGameObject")
+        local lk = body:call("getComponent(System.Type)", sdk.typeof("app.GmLockV2"))
+        if lk then lk:set_field("_IsCurrLock", false) end
+    end)
+    if id then gim.applied_at[id] = now() end
+    say("opened %s again (save and load if it still doesn't open)", tostring(id))
+end
+
 ext.relock_gimmick = function(gc)
     local id = context_id(gc)
     local list = gc:call("get_SDC"):get_field("_Structures")
@@ -4232,7 +4268,51 @@ gim.recheck_absent = function()
     for _, m in ipairs(delayed) do gim.queue[#gim.queue + 1] = m end
 end
 
+-- (mod19) one repair, once, in the host's own game: Chap3_02, where an item put in a slot (Gm02_027) never
+-- played its scene (a partner's story step moved the flow during it) and three doors got locked again by
+-- hand by mistake. The slot goes back to locked and the doors open; then a save and a load.
+gim.REPAIRS = {
+    { id = "repair-chap3_02-1", chapter = "Chap3_02",
+      relock = { "78a3f3a3" }, open = { "eec393b3", "5c2ebe09", "65e467bd" } },
+}
+gim.repair_tick = function()
+    local t = now()
+    if t < (gim.repair_t or 0) or me.go == nil then return end
+    gim.repair_t = t + 3
+    if ext.settled and not ext.settled() then return end
+    local st = session.status
+    if st and not st.is_host then return end -- the host's world is the one saved
+    local okd, s = pcall(fs.read, "re9coop_repairs_done.json")
+    local okj, done = pcall(json.load_string, okd and s or "")
+    done = (okj and type(done) == "table") and done or {}
+    for _, r in ipairs(gim.REPAIRS) do
+        if not done[r.id] and me.chapter == r.chapter then
+            gimmick_contexts(t)
+            local function find(short)
+                for id, gc in pairs(gim.by_id or {}) do
+                    if id:sub(1, #short) == short then return gc end
+                end
+            end
+            local n = 0
+            for _, short in ipairs(r.relock) do
+                local gc = find(short)
+                if gc then pcall(ext.relock_gimmick, gc) n = n + 1 end
+            end
+            for _, short in ipairs(r.open) do
+                local gc = find(short)
+                if gc then pcall(ext.unlock_gimmick, gc) n = n + 1 end
+            end
+            if n > 0 then
+                done[r.id] = os.date("%Y-%m-%d %H:%M")
+                pcall(fs.write, "re9coop_repairs_done.json", json.dump_string(done))
+                say("REPAIR done (%d things): SAVE NOW, go back to the main menu, load that save, and put the item in the slot again", n)
+            end
+        end
+    end
+end
+
 gim.gui_tick = function()
+    pcall(gim.repair_tick)
     pcall(gim.recheck_absent)
     if #gim.queue == 0 or not world_shared() then return end
     if ext.settled and not ext.settled() then return end -- (see the story's wait)
@@ -11254,12 +11334,25 @@ re.on_draw_ui(function()
         end
         if me.go and ext.near_gimmicks and imgui.tree_node("Redo a lock/slot next to me (its scene never played)") then
             imgui.text("Stand right at the lock / slot. Lock it again, then use the item on it again.")
-            if imgui.button("Look around me") then ext.later(function() local ok, l = pcall(ext.near_gimmicks); ext.near_list = ok and l or {} end) end
+            imgui.text_colored("Don't lock DOORS: only the slot / lock where the item goes. 'Open' undoes it.", 0xFF40C0FF)
+            if imgui.button("Look around me") then
+                ext.later(function()
+                    local ok, l = pcall(ext.near_gimmicks)
+                    ext.near_list = ok and l or {}
+                    for _, e in ipairs(ext.near_list) do
+                        log.info(TAG .. string.format("near: %.1f m %s %s %s%s %s", e.dist, tostring(e.id), tostring(e.kind), tostring(e.name),
+                            e.door and " DOOR" or "", table.concat(e.fields, " ")))
+                    end
+                end)
+            end
             for i, e in ipairs(ext.near_list or {}) do
                 if i > 15 then break end
                 if imgui.button("Lock again##g" .. i) then ext.later(function() pcall(ext.relock_gimmick, e.gc) end) end
                 imgui.same_line()
-                imgui.text(string.format("%.1f m  %s  %s", e.dist, tostring(e.name), table.concat(e.fields, " ")))
+                if imgui.button("Open##g" .. i) then ext.later(function() pcall(ext.unlock_gimmick, e.gc) end) end
+                imgui.same_line()
+                imgui.text(string.format("%.1f m  %s%s  %s  %s  %s", e.dist, e.door and "[DOOR] " or "", tostring(e.name),
+                    tostring(e.id):sub(1, 8), tostring(e.kind), table.concat(e.fields, " ")))
             end
             imgui.tree_pop()
         end
