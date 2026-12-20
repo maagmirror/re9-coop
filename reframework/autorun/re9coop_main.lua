@@ -5779,6 +5779,43 @@ local GIVE_KINDS = { Heal = true, Ammo = true, Material = true, SubWeapon = true
 local give = { names = {}, kinds = {} }
 ext.give = give
 
+-- (mod13) recover a key item lost to a dropped connection: every key item in the catalog with its name in
+-- the game's language (read once, inside the GUI update), and one put into our hands on request
+ext.key_list = nil
+ext.load_key_list = function()
+    local out = {}
+    local msg_get = sdk.find_type_definition("via.gui.message"):get_method("get(System.Guid)")
+    local d = sdk.get_managed_singleton("app.ItemManager"):get_field("_ItemCatalog"):get_field("_Dict")
+    local count = d:get_field("_count") or 0
+    for i, e in ipairs(d:get_field("_entries"):get_elements()) do
+        if i > count then break end
+        if (e:get_field("hashCode") or -1) >= 0 then
+            pcall(function()
+                local det = e:get_field("value"):get_field("_Value")
+                local c1 = det:get_field("_ItemCategory"):call("ToString")
+                local okc2, c2 = pcall(function() return det:get_field("_ItemSortCategory"):call("ToString") end)
+                if c1 == "KeyItem" or (okc2 and c2 == "KeyItem") then
+                    local id = e:get_field("key"):call("ToString")
+                    local okn, label = pcall(msg_get.call, msg_get, nil, det:get_field("_NameMessageId"))
+                    label = (okn and type(label) == "string" and label ~= "") and label or id
+                    out[#out + 1] = { id = id, label = label, low = (label .. " " .. id):lower() }
+                end
+            end)
+        end
+    end
+    table.sort(out, function(a, b) return a.label < b.label end)
+    ext.key_list = out
+end
+ext.give_key = function(id)
+    if me.go == nil then return end
+    local inv = me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment")):get_field("_Inventory")
+    if inv and box.add_entry(inv, id .. "|1|0|@0,0") then
+        say("put %s in your hands", id)
+    else
+        say("couldn't put %s in your hands (is there room?)", id)
+    end
+end
+
 -- the item's name in the game's language and its category (from the item catalog), kept
 local function item_info(id_name)
     local n = give.names[id_name]
@@ -11199,6 +11236,28 @@ re.on_draw_ui(function()
     if imgui.button("Unstick my controls") and ext.unlock_stuck_player then
         ext.later(ext.unlock_stuck_player)
         say("your controls: input locks let go")
+    end
+    if me.go and imgui.tree_node("Recover a lost key item") then
+        imgui.text("Only for a key item lost to a disconnect. Type part of its name.")
+        if ext.key_list == nil then
+            if imgui.button("Load key item list") then ext.later(function() pcall(ext.load_key_list) end) end
+        else
+            local ch, txt = imgui.input_text("Search", ext.key_filter or "")
+            if ch then ext.key_filter = txt end
+            local f = (ext.key_filter or ""):lower()
+            local shown = 0
+            for _, k in ipairs(ext.key_list) do
+                if f == "" or k.low:find(f, 1, true) then
+                    shown = shown + 1
+                    if shown > 40 then imgui.text("... (type more to narrow it)") break end
+                    if imgui.button("Give##" .. k.id) then ext.later(function() pcall(ext.give_key, k.id) end) end
+                    imgui.same_line()
+                    imgui.text(k.label .. "  (" .. k.id .. ")")
+                end
+            end
+            if shown == 0 then imgui.text("No key item matches.") end
+        end
+        imgui.tree_pop()
     end
 
     imgui.separator()
