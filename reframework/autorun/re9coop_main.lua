@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod15" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod16" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -5371,6 +5371,25 @@ cut.played = {} -- event id -> when it started here
 -- at once (the game's own skip: the story gets its end) and not sent.
 cut.REPLAY_WINDOW = 600
 cut.dup_skip = nil -- { id, till }: our own start of a scene we've had as a copy
+
+-- (mod16) every story cutscene either game played, kept in a file (last 40), so one that never played
+-- here (the partner's game had it, ours got stuck before it) can be played by hand from the menu
+cut.SEEN_FILE = "re9coop_cutscenes.json"
+cut.seen = nil
+cut.load_seen = function()
+    if cut.seen then return cut.seen end
+    local ok, s = pcall(fs.read, cut.SEEN_FILE)
+    local okj, d = pcall(json.load_string, ok and s or "")
+    cut.seen = (okj and type(d) == "table") and d or {}
+    return cut.seen
+end
+cut.remember = function(id, n, label, b, who)
+    local list = cut.load_seen()
+    for i = #list, 1, -1 do if list[i].id == id and list[i].chapter == me.chapter then table.remove(list, i) end end
+    list[#list + 1] = { id = id, n = n, label = label, b = b, chapter = me.chapter, who = who, t = os.date("%m-%d %H:%M") }
+    while #list > 40 do table.remove(list, 1) end
+    pcall(fs.write, cut.SEEN_FILE, json.dump_string(list))
+end
 if M_PLAY then
     sdk.hook(M_PLAY, function(args)
         local id = int32(sdk.to_int64(args[3]))
@@ -5386,6 +5405,7 @@ if M_PLAY then
         if cut.sent_at[id] and t - cut.sent_at[id] < cut.REPLAY_WINDOW then return end -- a retry: the partners have it
         local ok, label = pcall(function() return sdk.to_managed_object(args[5]):call("ToString") end)
         if ok and type(label) == "string" and label:find("CutScene") and #label < 200 then
+            pcall(cut.remember, id, int32(sdk.to_int64(args[4])), label, sdk.to_int64(args[6]) & 1 == 1, "you")
             send_ctrl(string.pack("<Bs1i4i4s2B", MSG.CUT_PLAY, me.chapter, id, int32(sdk.to_int64(args[4])), label, sdk.to_int64(args[6]) & 1))
             cut.stats.sent, cut.sent_at[id] = cut.stats.sent + 1, t
         end
@@ -5396,12 +5416,28 @@ ext.cut_ctrl = function(from, kind, data)
     if not world_shared() then return end
     if kind == MSG.CUT_PLAY then
         local _, chapter, id, n, label, b = string.unpack("<Bs1i4i4s2B", data)
-        if chapter == me.chapter then cut.mirror = { id = id, n = n, label = label, b = b == 1, at = now() + 3, sent = now(), from = from } end
+        if chapter == me.chapter then
+            cut.mirror = { id = id, n = n, label = label, b = b == 1, at = now() + 3, sent = now(), from = from }
+            local p = peers[from]
+            pcall(cut.remember, id, n, label, b == 1, p and p.name or "partner")
+        end
         return
     end
     if not cfg.skip_together then return end
     local _, chapter, id = string.unpack("<Bs1i4", data)
     if chapter == me.chapter then cut.pending, cut.until_t = id, now() + 5 end
+end
+
+ext.cut_play_saved = function(e)
+    local m = mediator()
+    if m == nil or me.go == nil or m:call("get_IsPlayingCutScene") then
+        say("can't play a cutscene right now (one is playing, or you're not in the game)")
+        return
+    end
+    cut.mirroring = true
+    local ok, err = pcall(M_PLAY.call, M_PLAY, m, e.id, e.n, e.label, e.b, nil, nil)
+    cut.mirroring = false
+    say(ok and "playing the cutscene %s" or "couldn't play the cutscene %s: " .. tostring(err), e.label)
 end
 
 -- inside the game's GUI update
@@ -8014,6 +8050,21 @@ local function report(ours, theirs, from, why)
     -- gone after a fuse). The guest gets the host's flows that are ahead (forward only, as a catch-up)
     -- and the differing gimmicks whole, as on joining.
     local st = session.status
+    -- (mod15) "Take my partner's story progress": the flows the partner is ahead on are taken here, forward
+    -- only (a scene that played in the partner's game but never here left our story behind it: door open,
+    -- the story waiting for the scene)
+    if why == "take" and theirs.chapter == me.chapter and world_shared() then
+        local n = 0
+        for h, w in pairs(theirs.flows or {}) do
+            local v = (ours.flows or {})[h] or 0
+            if type(w) == "number" and w > v and n < 200 then
+                pcall(story_ctrl, from, MSG.STORY_FWD, string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, tonumber(h), w))
+                n = n + 1
+            end
+        end
+        say("took %d story step(s) your partner was ahead on", n)
+        return
+    end
     if st and st.is_host and theirs.chapter == me.chapter and world_shared() then
         local nf, ng = 0, 0
         if cfg.story_sync then
@@ -8059,7 +8110,9 @@ ext.check_ctrl = function(from, kind, data)
         end)
     elseif kind == MSG.CHECK then
         local w = check.waiting
-        if w == nil or w.id ~= from then return end
+        -- (mod15) any partner's answer is taken: the host's own checks never got one ("no answer from your
+        -- partner in 60 s" every time, the id we asked and the one it came from not comparing equal)
+        if w == nil or (w.id ~= from and tostring(w.id) ~= tostring(from) and peers[w.id] ~= nil and peers[from] == nil) then return end
         check.waiting = nil
         local _, s = string.unpack("<Bs4", data)
         ext.later(function()
@@ -11136,6 +11189,25 @@ re.on_draw_ui(function()
         end
         imgui.same_line()
         if imgui.button("Check sync with partner") and ext.check then say("sync check: %s", ext.check.request("by hand")) end
+        if imgui.button("Take my partner's story progress (stuck: a scene didn't play here)") and ext.check then
+            say("story: %s", ext.check.request("take"))
+        end
+        if ext.cut and imgui.tree_node("Play a cutscene again (one that didn't play here)") then
+            imgui.text("Newest first. Only this chapter. Play the one that was missing, once.")
+            local list = ext.cut.load_seen()
+            local shown = 0
+            for i = #list, 1, -1 do
+                local e = list[i]
+                if e.chapter == me.chapter then
+                    shown = shown + 1
+                    if imgui.button("Play##cut" .. i) then ext.later(function() ext.cut_play_saved(e) end) end
+                    imgui.same_line()
+                    imgui.text(string.format("%s  %s  (seen by %s)", tostring(e.t), tostring(e.label), tostring(e.who)))
+                end
+            end
+            if shown == 0 then imgui.text("None recorded in this chapter yet.") end
+            imgui.tree_pop()
+        end
         imgui.same_line()
         if imgui.button("Leave") then
             send_ctrl(string.pack("<B", MSG_BYE))
