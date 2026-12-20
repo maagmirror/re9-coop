@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod20" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod24" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -50,7 +50,8 @@ local cfg = {
     box_sync = true,          -- one item box for both players
     save_with_host = true,    -- the guest's game autosaves whenever the host's game saves
     revive = true,            -- a lethal hit downs you while your partner is with you; they get you up
-    pickups_for_both = true,  -- ammo, healing, crafting items and enemy drops: each player picks up their own copy
+    pickups_for_both = true,
+    cut_gather = true, -- (mod23) a partner's story cutscene brings us next to them and plays here too  -- ammo, healing, crafting items and enemy drops: each player picks up their own copy
     recipe_sync = true,       -- a crafting recipe one player unlocks is unlocked for both
     respawn_at_partner = true, -- down and not got up in time: you come to next to your partner
     skip_together = true,     -- a cutscene one player skips is skipped for the other too
@@ -1391,7 +1392,7 @@ local M_ADD_HP = sdk.find_type_definition("app.HitPoint"):get_method(ADD_HP_SIG)
 local M_ADD_RHP = sdk.find_type_definition("app.HitPoint"):get_method(ADD_RHP_SIG)
 local TYPE_OUT_OF_AREA = sdk.typeof("app.CharacterOutOfAreaDriver")
 local ENEMY_HEAD = "<BHds1s1s1Bfffhhhhi4"
-local OWNER_HYSTERESIS = 3.0 -- metres the other player must be closer by before an enemy changes hands
+local OWNER_HYSTERESIS = 6.0 -- (mod21, was 3.0) -- metres the other player must be closer by before an enemy changes hands
 
 local foes = {
     active = false,        -- sharing enemies with someone right now
@@ -1585,7 +1586,10 @@ end
 -- a mesh whose scene actors were gone (c0000005 in MeshController, stand 2026-12-09). Kills try again.
 ext.cutscene_near = function()
     if in_cutscene == nil then return false end
-    if in_cutscene() then return true end
+    if in_cutscene() then
+        ext.cut_real_last = now()
+        return true
+    end
     -- (mod20) any timeline event playing (an in-game scene the game doesn't call a cutscene: its actors are
     -- enemies too), or our player held by the game: no kill or damage from the partner then. A zombie killed
     -- in the middle of one dropped its weapon out of the scene's actor list and the game crashed / the
@@ -1619,7 +1623,9 @@ ext.cutscene_near = function()
 end
 
 local function apply_damage(e, which, dmg, b1, b2)
-    if ext.cutscene_near() then
+    -- (mod24) only a real cutscene holds a partner's hit (it is not queued: held, it's lost). Any event or
+    -- a busy player (grabbed!) threw the partner's shots away: the zombie lived here, died there.
+    if (in_cutscene and in_cutscene()) or now() - (ext.cut_real_last or -100) < 5 then
         foes.stats.dmg_held = (foes.stats.dmg_held or 0) + 1
         return false
     end
@@ -1910,11 +1916,17 @@ local function arbitrate(t_now)
         local cands = { { id = "HOST", dist = (pos - my):length(), here = here, down = me_down } }
         for _, pp in ipairs(plist) do
             local pr = foes.presence[pp.id] and foes.presence[pp.id][id]
-            local there = pr ~= nil and t_now - pr.t < 1.5
+            local there = pr ~= nil and t_now - pr.t < 3 -- (mod21, was 1.5: a late report dropped the owner)
             local epos = there and pr.pos or pos
             cands[#cands + 1] = { id = pp.id, dist = (epos - pp.pos):length(), here = there, down = pp.down }
         end
         local want_id
+        -- (mod22) the partner's whole presence report is late (one packet): nothing changes hands. All
+        -- of a room's enemies went to the host and back every few seconds.
+        local rep_late = false
+        for _, pp in ipairs(plist) do
+            if cur_id == pp.id and t_now - (foes.presence_t and foes.presence_t[pp.id] or -100) > 3 then rep_late = true end
+        end
         -- dead here by our own hand: ours. Dead in a partner's game: its killer keeps it (the
         -- multi decision keeps a dead enemy's owner) and our copy dies through peer_dead
         if dead_flag and here and not dead_remote then
@@ -1922,8 +1934,24 @@ local function arbitrate(t_now)
         else
             want_id = foes.owner_decision_multi(cur_id, dead_flag == true, foes.bosses[kind] == true, cands)
         end
+        -- (mod21) an enemy keeps its owner at least 8 s (unless it died): its owner swapped every 0.5-2 s
+        -- (a presence report a moment late made the owner's copy look gone), and each handover hid it
+        -- in one game and woke it in the other: invisible zombies, one seen by one player only
+        foes.assigned_t = foes.assigned_t or {}
+        local cur_ok = false
+        for _, c in ipairs(cands) do if c.id == cur_id and c.here and not c.down then cur_ok = true end end
+        if want_id ~= cur_id and cur_id ~= nil and not dead_flag and cur_ok
+            and (t_now - (foes.assigned_t[id] or -100) < 8 or (rep_late and foes.presence_t ~= nil and t_now - (foes.presence_t[cur_id] or -100) < 10)) then
+            want_id = cur_id
+        end
         if want_id ~= cur_id then
-            ext.dbg("enemy %s %s owner %s -> %s%s", id:sub(1, 8), tostring(kind), tostring(cur_id), tostring(want_id), dead_flag and " (dead)" or "")
+            foes.assigned_t[id] = t_now
+            local why = {}
+            for _, c in ipairs(cands) do
+                why[#why + 1] = string.format("%s %.0fm%s%s", c.id == "HOST" and "host" or "guest", c.dist, c.here and "" or " gone", c.down and " down" or "")
+            end
+            ext.dbg("enemy %s %s owner %s -> %s%s [%s]", id:sub(1, 8), tostring(kind), tostring(cur_id), tostring(want_id),
+                dead_flag and " (dead)" or "", table.concat(why, ", "))
             foes.assigned[id] = want_id
             set_owner(id, want_id == "HOST")
             for pid, ch in pairs(per_peer) do
@@ -2072,13 +2100,18 @@ enemy_ctrl = function(from, kind, data)
         if not foes.arbiter then return end
         local _, chapter, n, pos = string.unpack("<Bs1B", data)
         if chapter ~= me.chapter then foes.presence[from] = {} return end
-        local pmap = {}
+        -- (mod22) merged into what we had: an enemy missing from one report keeps its last entry (it
+        -- ages out after 3 s) instead of counting as gone at once
+        local pmap = foes.presence[from] or {}
         local t = now()
+        foes.presence_t = foes.presence_t or {}
+        foes.presence_t[from] = t
         for _ = 1, n do
             local id, x, y, z, dead
             id, x, y, z, dead, pos = string.unpack("<s1fffB", data, pos)
             pmap[id] = { pos = Vector3f.new(x, y, z), dead = dead == 1, t = t }
         end
+        for id, pr in pairs(pmap) do if t - pr.t > 10 then pmap[id] = nil end end
         foes.presence[from] = pmap
     elseif kind == MSG.ENEMIES_DEAD then
         local _, chapter, n, pos = string.unpack("<Bs1H", data)
@@ -2119,7 +2152,7 @@ local function guard_suspend(args)
     local st = id and foes.states[id]
     local grace = st and foes.bosses[st.kind] and 5.0 or 1.5
     -- (modified build) only a copy near us is kept up: farther, the game's own suspend (an area going off) goes through
-    if st and not st.far and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace and foes.near_me(id, 15) then
+    if st and not st.far and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace and foes.near_me(id) then
         return sdk.PreHookResult.SKIP_ORIGINAL
     end
 end
@@ -2297,7 +2330,15 @@ local function enemies_tick(t_now)
         local go = pup.go
         -- (modified build) a copy the game put to sleep (its area off here) stays asleep: forced awake and
         -- warped, it updated in an area this game hadn't loaded (both games crashed)
-        if not go:call("get_UpdateSelf") then has = false end
+        if not go:call("get_UpdateSelf") then
+            -- (mod24) near us (our area is loaded there): woken again. Left asleep it stayed invisible
+            -- for good while the partner fought it (the copy was never released: their stream goes on).
+            if has and not (st and st.far) and foes.near_me(id) then
+                pcall(go.call, go, "set_UpdateSelf", true)
+            else
+                has = false
+            end
+        end
         if go:call("get_DrawSelf") ~= has then go:call("set_DrawSelf", has) end
         if has and cm then
             local rt_p = peer_render_time(t_now, st.owner_id)
@@ -2743,6 +2784,15 @@ re.on_application_entry("LateUpdateBehavior", function()
     for id, dv in pairs(A.drive) do
         local d = world.doors[id]
         local ok, cur = pcall(function() return d and d:get_field("_CurrAngle") end)
+        -- (mod23) a door never touched here (_IsFirstTouch: its first opening plays its own animation)
+        -- follows the partner who opened it: the first touch is cleared. It ended the drive: the door
+        -- stood open in the partner's game and shut here.
+        pcall(function()
+            if d and d:get_field("_IsFirstTouch") == true and d:call("get_IsActionTypeLock") ~= true
+                and d:get_field("_IsOperateBlock") ~= true and d:get_field("_IsExternalControl") ~= true then
+                d:set_field("_IsFirstTouch", false)
+            end
+        end)
         local ok_busy, busy = pcall(function()
             return d and (d:call("get_IsActionTypeLock") == true or d:get_field("_IsOperateBlock") == true
                 or d:get_field("_IsExternalControl") == true or d:get_field("_IsFirstTouch") == true)
@@ -3396,6 +3446,14 @@ local function partner_to_follow()
     end
     local echo = peers[LOOPBACK_ID]
     return echo and #echo.snaps > 0 and echo or nil
+end
+
+-- (mod23) to a given spot (a partner's, kept when its cutscene started)
+ext.warp_to = function(pos, rot)
+    if me.pc == nil or pos == nil then return false end
+    local cm = character_manager()
+    if cm == nil then return false end
+    return pcall(cm.call, cm, WARP_SIG, me.pc:call("get_ID"), nullable_vec3(pos), nullable_quat(rot or Quaternion.new(1, 0, 0, 0)))
 end
 
 local function teleport_to_partner()
@@ -4300,10 +4358,7 @@ end
 -- (mod19) one repair, once, in the host's own game: Chap3_02, where an item put in a slot (Gm02_027) never
 -- played its scene (a partner's story step moved the flow during it) and three doors got locked again by
 -- hand by mistake. The slot goes back to locked and the doors open; then a save and a load.
-gim.REPAIRS = {
-    { id = "repair-chap3_02-1", chapter = "Chap3_02",
-      relock = { "78a3f3a3" }, open = { "eec393b3", "5c2ebe09", "65e467bd" } },
-}
+gim.REPAIRS = {} -- (mod24) the Chap3_02 repair ran once (2026-12-20); emptied so it never runs again
 gim.repair_tick = function()
     local t = now()
     if t < (gim.repair_t or 0) or me.go == nil then return end
@@ -4348,7 +4403,7 @@ gim.gui_tick = function()
     -- (modified build) the partner's gimmick changes wait while our player is in an interaction: written
     -- into a puzzle we were solving (both at the atoms), it ended under us and left our player frozen with
     -- its controls on screen. They're applied as soon as we're out (2 minutes at most).
-    if (ext.player_busy and ext.player_busy()) or (in_cutscene and in_cutscene()) then
+    if ext.player_busy and ext.player_busy() and now() - (ext.own_interact_t or -100) < 180 then
         gim.busy_since = gim.busy_since or now()
         if now() - gim.busy_since < 120 then return end
     else
@@ -4379,7 +4434,7 @@ gim.gui_tick = function()
                     gim.queue[#gim.queue + 1] = m
                 elseif err == "missing" then
                     -- (mod12) not loaded here: kept until its area loads (an unlock the partner did far away)
-                    local okk, _, cid, name = pcall(string.unpack, "<Bs1s1s1", m.data)
+                    local okk, _, _, cid, name = pcall(string.unpack, "<Bs1s1s1", m.data)
                     if okk and cid then
                         m.till = nil
                         gim.absent_trig[cid .. "|" .. name] = m
@@ -4879,13 +4934,16 @@ story_ctrl = function(from, kind, data)
 end
 
 ext.story_hold = function()
-    local busy = (ext.player_busy and ext.player_busy()) or (in_cutscene and in_cutscene())
+    -- (mod24) only an interaction we began ourselves (an item put in, a puzzle) holds the partner's
+    -- steps, 30 s at most: a lock the partner's own step started here waits on their next step, and
+    -- holding that one froze us (a deadlock until the cap)
+    local busy = ext.player_busy and ext.player_busy() and now() - (ext.own_interact_t or -100) < 60
     if not busy then
         story.busy_since = nil
         return false
     end
     story.busy_since = story.busy_since or now()
-    return now() - story.busy_since < 120
+    return now() - story.busy_since < 30
 end
 
 story_reset = function()
@@ -5586,6 +5644,18 @@ ext.cut_ctrl = function(from, kind, data)
         local _, chapter, id, n, label, b = string.unpack("<Bs1i4i4s2B", data)
         if chapter == me.chapter then
             cut.mirror = { id = id, n = n, label = label, b = b == 1, at = now() + 3, sent = now(), from = from }
+            -- where the partner stood as it started (in it, the scene moves their character)
+            pcall(function()
+                local p = peers[from]
+                local sn = p and p.snaps
+                for i = #sn, 1, -1 do
+                    if (sn[i].flags or 0) & FLAG_CUTSCENE == 0 then
+                        cut.mirror.pos, cut.mirror.rot = sn[i].pos + sn[i].rot * Vector3f.new(0, 0, -1.0), sn[i].rot
+                        break
+                    end
+                end
+                if cut.mirror.pos == nil and sn and #sn > 0 then cut.mirror.pos, cut.mirror.rot = sn[#sn].pos, sn[#sn].rot end
+            end)
             local p = peers[from]
             pcall(cut.remember, id, n, label, b == 1, p and p.name or "partner")
         end
@@ -5612,6 +5682,27 @@ end
 ext.cut_gui = function()
     local t = now()
     local mr = cut.mirror
+    -- (mod23) far from the partner (30 m): we're brought next to them first, then it plays here too (the
+    -- scene's area is loaded there). Before, it didn't play here at all and the story went on without
+    -- us. Not while down, dead or in a scene of our own; "Cutscenes: come to my partner" in the menu.
+    if mr and t >= mr.at and not mr.gathered and cfg.cut_gather ~= false and mr.pos and me.go
+        and not me.down and not me.dead and t - mr.sent < 10 then
+        local far = true
+        pcall(function()
+            local my = me.go:call("get_Transform"):call("get_Position")
+            far = (mr.pos - my):length() >= 30
+        end)
+        local m0 = mediator()
+        local busy_here = (m0 and m0:call("get_IsPlayingCutScene")) or (ext.player_busy and ext.player_busy())
+        if far and not busy_here then
+            mr.gathered = true
+            if ext.warp_to(mr.pos, mr.rot) then
+                mr.at = t + 2.0 -- the area around us loads, then the scene
+                say("your partner's cutscene: bringing you to them")
+                return
+            end
+        end
+    end
     if mr and t >= mr.at then
         cut.mirror = nil
         local m = mediator()
@@ -5625,7 +5716,12 @@ ext.cut_gui = function()
             local my = me.go:call("get_Transform"):call("get_Position")
             near = s ~= nil and s.pos ~= nil and (s.pos - my):length() < 30
         end)
-        if m and me.go and near and t - mr.at < 12 and not (mine and t - mine < cut.REPLAY_WINDOW) and current_event(m) ~= mr.id
+        -- (mod24) after a gather: only once our game has settled where it put us (the area loaded)
+        if mr.gathered and ext.settled and not ext.settled() and t - mr.sent < 20 then
+            cut.mirror, mr.at = mr, t + 0.5
+            return
+        end
+        if m and me.go and near and t - mr.at < 12 and t - mr.sent < 20 and not (mine and t - mine < cut.REPLAY_WINDOW) and current_event(m) ~= mr.id
             and not m:call("get_IsPlayingCutScene") then
             cut.mirroring = true
             local ok = pcall(M_PLAY.call, M_PLAY, m, mr.id, mr.n, mr.label, mr.b, nil, nil)
@@ -7268,7 +7364,10 @@ ext.keys_gui = function()
     end
     -- (mod13) a key item picked up goes to the partner too (it was only the story's): one player picked it
     -- up, the connection dropped and neither had it after. Not one taken from the item box (it was ours).
-    local quiet = t - (box.used_t or -100) > 10 and t - (sh.added_t or -100) > 3
+    -- (mod24) a key item picked up is NOT sent again (mod13 sent it): each player picks up their own
+    -- copy, which also sets the story's pickup (a key handed over in hand opened the door but its scene
+    -- never started). A lost one is kept by the inventory saved every 5 s, or recovered from the menu.
+    local quiet = t - (world.picked_t or -100) > 5 and t - (box.used_t or -100) > 10 and t - (sh.added_t or -100) > 3
     for name, list in pairs(cur) do
         if #list > (base[name] or 0) and quiet and not sh.got[name] then
             sh.got[name] = true
@@ -7591,7 +7690,7 @@ local function fade_watch(t_now)
             fresh.lock_since, fresh.lock_hinted, fresh.lock_mine = nil, nil, nil
         end
     else
-        fresh.lock_since = nil
+        fresh.lock_since, fresh.lock_hinted, fresh.lock_mine = nil, nil, nil
     end
 end
 
@@ -11598,6 +11697,7 @@ re.on_draw_ui(function()
     c, v = imgui.checkbox("Save when the host saves (guest; an autosave)", cfg.save_with_host); if c then cfg.save_with_host, changed = v, true end
     c, v = imgui.checkbox("Go down instead of dying while your partner is with you", cfg.revive); if c then cfg.revive, changed = v, true end
     c, v = imgui.checkbox("Ammo, healing and materials: each player picks up their own", cfg.pickups_for_both); if c then cfg.pickups_for_both, changed = v, true end
+    c, v = imgui.checkbox("Cutscenes: come to my partner and watch it together", cfg.cut_gather ~= false); if c then cfg.cut_gather, changed = v, true end
     c, v = imgui.checkbox("Name tags", cfg.nametags); if c then cfg.nametags, changed = v, true end
     c, v = imgui.checkbox("Partner HUD card (top-right)", cfg.partner_hud); if c then cfg.partner_hud, changed = v, true end
     c, v = imgui.checkbox("Co-op lobby on Main Menu", cfg.title_coop_menu)
