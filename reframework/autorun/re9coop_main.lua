@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod13" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod14" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -5806,13 +5806,49 @@ ext.load_key_list = function()
     table.sort(out, function(a, b) return a.label < b.label end)
     ext.key_list = out
 end
+-- (mod14) where the real one lies in this world: picked up the game's way it also sets the story's flags
+-- (one put in our hands doesn't, and a scene that waits for that pickup doesn't start)
+ext.find_key = function(id)
+    if me.go == nil then return end
+    world.refresh(now())
+    local mp = me.go:call("get_Transform"):call("get_Position")
+    local found = 0
+    for wid, core in pairs(world.items or {}) do
+        pcall(function()
+            local okn, name = pcall(function() return core:call("get_ItemID"):get_field("_Name") end)
+            if not okn or name ~= id then return end
+            local spawned = core:get_field("_Context"):call("get_IsSpawn")
+            local okp, pos = pcall(function() return core:call("get_GameObject"):call("get_Transform"):call("get_Position") end)
+            found = found + 1
+            if okp and pos then
+                say("%s (%s): %s, %.0f m from you (%.1f, %.1f, %.1f)", id, wid, spawned and "lying here" or "taken in this world",
+                    (pos - mp):length(), pos.x, pos.y, pos.z)
+            else
+                say("%s (%s): %s", id, wid, spawned and "lying here" or "taken in this world")
+            end
+        end)
+    end
+    if found == 0 then say("%s isn't lying anywhere loaded here (go near where it was and try again)", id) end
+    pcall(function()
+        local names = {}
+        for _, f in ipairs(sdk.find_type_definition("app.ItemStockChangedEventType"):get_fields()) do
+            if f:is_static() then names[#names + 1] = f:get_name() end
+        end
+        log.info(TAG .. "ItemStockChangedEventType: " .. table.concat(names, ", "))
+    end)
+end
+
 ext.give_key = function(id)
     if me.go == nil then return end
-    local inv = me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment")):get_field("_Inventory")
-    if inv and box.add_entry(inv, id .. "|1|0|@0,0") then
-        say("put %s in your hands", id)
+    -- (mod14) dropped at our feet, for us to pick up the game's way: its pickup sets what the story waits
+    -- for (one put straight in our hands opened the door but the scene after it never started)
+    local p = me.go:call("get_Transform"):call("get_Position")
+    local n0 = drops.stats.made
+    make_drop(id, 1, p.x, p.y + 0.1, p.z)
+    if drops.stats.made > n0 then
+        say("%s is on the floor at your feet: pick it up", id)
     else
-        say("couldn't put %s in your hands (is there room?)", id)
+        say("couldn't drop %s here", id)
     end
 end
 
@@ -11250,6 +11286,8 @@ re.on_draw_ui(function()
                 if f == "" or k.low:find(f, 1, true) then
                     shown = shown + 1
                     if shown > 40 then imgui.text("... (type more to narrow it)") break end
+                    if imgui.button("Find##" .. k.id) then ext.later(function() pcall(ext.find_key, k.id) end) end
+                    imgui.same_line()
                     if imgui.button("Give##" .. k.id) then ext.later(function() pcall(ext.give_key, k.id) end) end
                     imgui.same_line()
                     imgui.text(k.label .. "  (" .. k.id .. ")")
