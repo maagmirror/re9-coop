@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod7" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod8" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -9838,7 +9838,6 @@ end
 lobby.gui_ok = function()
     if me.go ~= nil then return false end
     if ext.now() < (lobby.gui_block_until or 0) then return false end
-    if ext.fresh and (ext.fresh.phase == "loading_world" or ext.fresh.phase == "starting") then return false end
     return ext.title_controller ~= nil and ext.title_controller() ~= nil -- menu ready (phase 7)
 end
 local function gui_set_text(el, txt)
@@ -10401,8 +10400,10 @@ function lobby.exit(for_launch)
     lobby.rows_sig = ""
     clear_diorama()
     apply_diorama_scene(1)
-    if for_launch then lobby.block_gui(60) end
-    if not for_launch then
+    -- (modified build, fixed in mod8) the title menu is put back as it was before launching too: mod4 left
+    -- the lobby's rows in it, the title flow ignored the Continue that loads the host's world and the guest
+    -- was started fresh far away, frozen. The menu's texts are blocked only after it's back.
+    if not for_launch or me.go == nil then
         local ui = find_ui1010()
         if ui and lobby.orig_types then
             lobby.menu_patched = false
@@ -10416,6 +10417,7 @@ function lobby.exit(for_launch)
     else
         lobby.ui1010 = nil
     end
+    if for_launch then lobby.block_gui(60) end
     send_lobby_state()
 end
 ext.lobby_close = lobby.exit
