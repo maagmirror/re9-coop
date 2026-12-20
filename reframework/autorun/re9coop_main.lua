@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod35" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod36" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -6198,6 +6198,12 @@ sdk.hook(sdk.find_type_definition("app.ItemManager"):get_method(SIG_GEN), functi
     local okp, pos = pcall(sdk.to_valuetype, args[4], "via.Position")
     if a == nil or not okp or pos == nil then return end
     local item = a:get_field("_ItemID")
+    -- (mod36) an app.ItemID object, not a string: its name (nothing was ever sent before)
+    if type(item) ~= "string" then
+        local okn, nm = pcall(function() return item:get_field("_Name") end)
+        if not okn or type(nm) ~= "string" then okn, nm = pcall(function() return item:call("ToString") end) end
+        item = (okn and type(nm) == "string") and nm or nil
+    end
     local okc, count = pcall(a.get_field, a, "_Stock")
     if type(item) ~= "string" then return end
     send_ctrl(string.pack("<Bs1s1i4ddd", MSG.DROP, me.chapter, item, okc and count or 1,
@@ -6206,12 +6212,27 @@ sdk.hook(sdk.find_type_definition("app.ItemManager"):get_method(SIG_GEN), functi
 end, nil)
 
 sdk.hook(sdk.find_type_definition("app.ItemCore"):get_method("notifyPickupped(System.Boolean)"), function(args)
-    if drops.applying or not share() or cfg.pickups_for_both or (sdk.to_int64(args[3]) & 1) == 0 then return end
+    if drops.applying or not share() or (sdk.to_int64(args[3]) & 1) == 0 then return end
     local core = sdk.to_managed_object(args[2])
     local ok, gt = pcall(core.get_field, core, "_GenerateType")
     if not ok or not is_relief(gt) then return end
     local name = core:call("get_ItemID"):get_field("_Name")
     local p = core:call("get_GameObject"):call("get_Transform"):call("get_Position")
+    -- (mod36) each picks up their own copy of an enemy drop, but a gift is taken from both floors
+    if cfg.pickups_for_both then
+        local gift = false
+        for i = #(drops.gifts or {}), 1, -1 do
+            local g = drops.gifts[i]
+            if now() - g.t > 1800 then
+                table.remove(drops.gifts, i)
+            elseif g.item == name and (Vector3f.new(g.x, g.y, g.z) - p):length() < 2.0 then
+                table.remove(drops.gifts, i)
+                gift = true
+                break
+            end
+        end
+        if not gift then return end
+    end
     send_ctrl(string.pack("<Bs1s1ddd", MSG.DROP_TAKEN, me.chapter, name, p.x, p.y, p.z))
 end, nil)
 
@@ -6413,10 +6434,21 @@ give.drop = function(e)
         pos:set_field("y", p.y + 0.1)
         pos:set_field("z", p.z + f.z * 0.8)
         local im = sdk.get_managed_singleton("app.ItemManager")
-        if not pcall(im.call, im, SIG_GEN, a, pos, Quaternion.new(1, 0, 0, 0), relief(), nil, nil) then
+        drops.applying = true -- (mod36) sent below, as a gift
+        local okg = pcall(im.call, im, SIG_GEN, a, pos, Quaternion.new(1, 0, 0, 0), relief(), nil, nil)
+        drops.applying = false
+        if not okg then
             say("couldn't drop %s", e.name)
             return
         end
+        -- (mod36) the partner's game makes it too: the drop hook read the item's id as a string and it
+        -- isn't one, so nothing was sent and only the giver saw it. A negative count marks a gift: whoever
+        -- picks it up takes it from both floors (each one's own copy is for enemy drops only).
+        local gx, gy, gz = p.x + f.x * 0.8, p.y + 0.1, p.z + f.z * 0.8
+        send_ctrl(string.pack("<Bs1s1i4ddd", MSG.DROP, me.chapter, e.item, -math.max(1, e.count or 1), gx, gy, gz))
+        drops.stats.sent = drops.stats.sent + 1
+        drops.gifts = drops.gifts or {}
+        drops.gifts[#drops.gifts + 1] = { item = e.item, x = gx, y = gy, z = gz, t = now() }
         local moved = sdk.find_type_definition("app.ItemStockChangedEventType"):get_field("Moved"):get_data(nil)
         pcall(e.inv.call, e.inv, SIG_REMOVE_HAND, e.key, moved)
         say("dropped %s x%d for your partner", e.name, e.count)
@@ -6598,10 +6630,17 @@ local function take_drop(item, x, y, z)
     end
 end
 
-ext.drops_ctrl = function(_, kind, data)
+ext.drops_ctrl = function(from, kind, data)
     if not share() then return end
     if kind == MSG.DROP then
         local _, chapter, item, count, x, y, z = string.unpack("<Bs1s1i4ddd", data)
+        if count < 0 then -- (mod36) a gift: taken from both floors when picked up
+            count = -count
+            drops.gifts = drops.gifts or {}
+            drops.gifts[#drops.gifts + 1] = { item = item, x = x, y = y, z = z, t = now() }
+            local p = peers[from]
+            say("%s left you %s x%d on the floor", p and p.name or "your partner", item, count)
+        end
         if chapter == me.chapter then ext.later(function() make_drop(item, count, x, y, z) end) end
     else
         local _, chapter, item, x, y, z = string.unpack("<Bs1s1ddd", data)

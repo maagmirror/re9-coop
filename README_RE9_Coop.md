@@ -49,7 +49,8 @@
 > - **Cinemáticas al llegar / Cutscenes on arrival (mod33):** si el compañero vio una escena y estabas lejos, se te reproduce cuando llegás a ese lugar (20 m, hasta 15 min). El traslado automático de mod23 queda apagado por defecto.
 > - **Corrección automática / Auto-correction (mod34):** el chequeo de sincronización corre cada 90 s (antes 5 min) y además corrige los zombis: los muertos en el juego del host mueren en el del invitado.
 > - **Dar objetos / Give items (mod35):** "Give to partner (from here)" en el menú del mod (Insert), por si la opción no aparece en el inventario del juego; el log anota por qué no aparece.
-> - **Versión:** `0.17.2-mod35`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Regalos visibles / Gifts seen by both (mod36):** lo que das al compañero ahora aparece también en su juego (antes solo lo veía quien lo daba) y desaparece de los dos pisos cuando alguien lo agarra.
+> - **Versión:** `0.17.2-mod36`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
