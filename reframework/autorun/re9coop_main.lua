@@ -3710,6 +3710,8 @@ ext.relock_gimmick = function(gc)
             pcall(x.set_field, x, "_IsDone", false)
             pcall(x.set_field, x, "_IsLock", true)
             pcall(x.set_field, x, "_IsInteracted", false)
+            pcall(x.set_field, x, "_IsInteractable", true)
+            pcall(x.set_field, x, "_IsOperable", true)
             pcall(x.call, x, "onDirty")
         elseif tn:find("LockData", 1, true) then
             pcall(x.set_field, x, "_UnlockCount", 0)
@@ -3722,7 +3724,7 @@ ext.relock_gimmick = function(gc)
         if lk then lk:set_field("_IsCurrLock", true) end
     end)
     if id then gim.applied_at[id] = now() end
-    say("put %s back to locked: use the item on it again", tostring(id))
+    say("put %s back to locked: save, load that save, then use the item on it again", tostring(id))
 end
 
 local function pack_gimmick(id, entries, full)
