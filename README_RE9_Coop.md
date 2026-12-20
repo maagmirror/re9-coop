@@ -38,7 +38,10 @@
 > - **Zombis invisibles / desincronizados (mod21):** un enemigo ya no cambia de "dueño" (el juego que lo controla) cada 1-2 s: lo mantiene al menos 8 s, el otro tiene que estar 6 m más cerca (antes 3) y un aviso de red atrasado ya no cuenta como "se fue" (mod22: si el aviso entero del compañero llega tarde, nadie cambia de dueño). Cada cambio lo escondía en un juego y lo despertaba en el otro.
 > - **Cinemáticas juntos / Cutscenes together (mod23):** si el compañero empieza una cinemática de historia y estás lejos, te lleva junto a él y la ves también (opción en el menú). **Puertas:** una puerta que nunca tocaste ("primer toque") ahora sigue al compañero en vez de quedar cerrada para vos.
 > - **Revisión completa / Full review (mod24):** zombis que el juego dormía quedaban invisibles para siempre (ahora se despiertan cerca tuyo); el daño del compañero ya no se pierde fuera de cinemáticas reales (agarrado, eventos); los desbloqueos lejanos de mod12 ahora sí se aplican; la espera de historia solo en interacciones tuyas (máx. 30 s, evitaba un bloqueo mutuo); un enemigo cuyo dueño lo perdió cambia enseguida; la escena compartida espera a que cargue la zona; los objetos clave ya no se duplican (cada uno agarra el suyo).
-> - **Versión:** `0.17.2-mod24`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Armas y disparos del compañero / Partner weapons & shots (mod25):** en primera persona el arma del compañero ya se manda (antes su copia no tenía arma); armas cuyo modelo está en un sub-objeto ahora se ven; los disparos usan el sonido de tu copia de esa misma arma si la llevás.
+> - **Cinemática cortada / Cut-off cutscene (mod26):** la cinemática del compañero ya no se corta al segundo en tu pantalla (la protección contra repetidas la confundía con una repetición).
+> - **Disparos del compañero más bajos / Quieter partner shots (mod27):** se escuchan como a 8 m de distancia como mínimo (más bajos que los tuyos), desde su dirección.
+> - **Versión:** `0.17.2-mod27`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

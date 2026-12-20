@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod24" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod27" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -275,6 +275,8 @@ end
 local function read_weapon(pc, go)
     local ok, id = pcall(function() return pc:call("get_Common"):call("get_EquipWeaponID"):call("ToString") end)
     local want = (ok and id and id:match("^arm")) and id or nil
+    local okf, fps = pcall(pc.call, pc, "get_IsFPSCharacter")
+    fps = okf and fps == true
     local fallback
     local c = go:call("get_Transform"):call("get_Child")
     while c do
@@ -282,6 +284,12 @@ local function read_weapon(pc, go)
         local n = cgo and cgo:call("get_Name") or ""
         if n:match("^arm") then
             local okd, drawn = pcall(cgo.call, cgo, "get_DrawSelf")
+            -- (mod25) the equipped one counts even when it isn't drawn: in first person the game draws the
+            -- weapon on the first-person arms, this one stays hidden, and the partner's copy held nothing
+            if want and n == want and fps then
+                fallback = c
+                break
+            end
             if okd and drawn then
                 local pj = c:call("get_ParentJoint") or "R_Wep"
                 if want and n == want then
@@ -300,6 +308,19 @@ local function read_weapon(pc, go)
     if not ok_cgo or cgo == nil then return "", "", nil, "R_Wep", 0, 0, 0, 1, 0, 0, 0 end
     local mesh = cgo:call("getComponent(System.Type)", TYPE_MESH)
     local mh = mesh and mesh:call("getMesh")
+    -- (mod25) a weapon whose mesh sits on a child object (its own has none): that child's. It sent an
+    -- empty mesh and the partner's copy showed no weapon for these guns.
+    if mh == nil then
+        pcall(function()
+            local cc = fallback:call("get_Child")
+            while cc and mh == nil do
+                local m2 = cc:call("get_GameObject"):call("getComponent(System.Type)", TYPE_MESH)
+                local h2 = m2 and m2:call("getMesh")
+                if h2 and (h2:call("get_ResourcePath") or "") ~= "" then mesh, mh = m2, h2 end
+                cc = cc:call("get_Next")
+            end
+        end)
+    end
     local mt = mesh and mesh:call("get_Material")
     local pj = fallback:call("get_ParentJoint") or "R_Wep"
     local ok_lp, lp = pcall(fallback.call, fallback, "get_LocalPosition")
@@ -1121,6 +1142,7 @@ end, nil)
 -- (modified build) the partner's sounds (body, gun) aren't played here when their character is more than
 -- SOUND_FAR m from ours: far ahead, their shots and steps were heard as if they were close
 me.SOUND_FAR = 40.0
+me.SHOT_MIN_DIST = 8.0 -- (mod27) the partner's shots sound at least this far away (quieter than ours)
 me.partner_far = function(pup)
     local ok, d = pcall(function()
         local a = pup.root:call("get_Transform"):call("get_Position")
@@ -1145,13 +1167,64 @@ end
 
 -- Played through our own gun's sound container (it has the gun sound banks loaded), placed at the
 -- partner's hand. A gun we don't carry may have no bank loaded here; then it's silent.
+-- (mod25) the sound container of our own copy of the partner's gun (we carry it: its sound bank is
+-- loaded), found by its mesh among our arm* objects and kept per gun. Through our gun in hand alone, a
+-- partner's shot with another gun was silent.
+me.sc_by_mesh = {}
+me.sc_for_mesh = function(mesh_path)
+    if mesh_path == nil or mesh_path == "" or me.go == nil then return nil end
+    local hit = me.sc_by_mesh[mesh_path]
+    if hit ~= nil then
+        if hit and hit.go_addr == me.go_addr then return hit.sc end
+    end
+    local found
+    pcall(function()
+        local c = me.go:call("get_Transform"):call("get_Child")
+        while c and found == nil do
+            local cgo = c:call("get_GameObject")
+            if (cgo:call("get_Name") or ""):match("^arm") then
+                local function mesh_of(g)
+                    local m = g:call("getComponent(System.Type)", TYPE_MESH)
+                    local h = m and m:call("getMesh")
+                    return h and h:call("get_ResourcePath") or ""
+                end
+                local same = mesh_of(cgo) == mesh_path
+                if not same then
+                    local cc = c:call("get_Child")
+                    while cc and not same do
+                        same = mesh_of(cc:call("get_GameObject")) == mesh_path
+                        cc = cc:call("get_Next")
+                    end
+                end
+                if same then found = cgo:call("getComponent(System.Type)", TYPE_SOUND) end
+            end
+            c = c:call("get_Next")
+        end
+    end)
+    me.sc_by_mesh[mesh_path] = found and { sc = found, go_addr = me.go_addr } or nil
+    return found
+end
+
 local function play_partner_sound(p, id)
     local pup = p.puppet
     if not cfg.shot_fx or pup == nil or pup.state ~= "ready" or not pup.visible then return end
-    local sc = me.weapon_sc or me.player_sc
+    local sc = (p.weapon and me.sc_for_mesh(p.weapon.mesh)) or me.weapon_sc or me.player_sc
     local pos = pup:hand_position()
     if sc == nil or pos == nil then return end
     if me.partner_far(pup) then return end
+    -- (mod27) a little quieter than our own shots: the game has no volume for one sound, so it's played at
+    -- least SHOT_MIN_DIST m from us in the partner's direction (the game's distance fade lowers it, and
+    -- the side it comes from stays right). Right next to us their shots were as loud as ours: deafening.
+    pcall(function()
+        local my = me.go:call("get_Transform"):call("get_Position")
+        local d = pos - my
+        local len = d:length()
+        local min_d = me.SHOT_MIN_DIST or 8.0
+        if len < min_d then
+            if len < 0.05 then d, len = Vector3f.new(0, 0, 1), 1 end
+            pos = my + d * (min_d / len)
+        end
+    end)
     fx_replaying = true
     pcall(M_SND_AT.call, M_SND_AT, sc, id, pos, nil, 0xFFFFFFFF, 1, nil, nil, nil, nil)
     fx_replaying = false
@@ -5624,6 +5697,12 @@ if M_PLAY then
         cut.played[id] = t
         if cut.mirroring or not world_shared() then return end
         if copied and t - copied < cut.REPLAY_WINDOW then
+            -- (mod26) our story starting the copy we're watching right now (the partner's step came just
+            -- after the copy began) is the same scene, not a repeat: it was skipped a moment after it
+            -- began and only the partner saw it. Only a start after the copy has ended is a repeat.
+            local m = mediator()
+            local playing_it = m and current_event(m) == id
+            if playing_it or t - copied < 120 then return end
             cut.dup_skip = { id = id, till = t + 10 }
             return
         end
