@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod8" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod11" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -3980,6 +3980,16 @@ end
 gim.trigger_index = trigger_index
 
 sdk.hook(M_TRIGGER_PROCESS, function(args)
+    -- (modified build) an interaction of our own next to our player (not a partner's replay): the input
+    -- lock that may follow it is ours (a puzzle, an inspected item) and isn't undone by the lock watcher
+    if not gim.trigger_applying and me.go ~= nil then
+        pcall(function()
+            local go = sdk.to_managed_object(args[3])
+            local gp = go and go:call("get_Transform"):call("get_Position")
+            local mp = me.go:call("get_Transform"):call("get_Position")
+            if gp and mp and (gp - mp):length() < 4 then ext.own_interact_t = now() end
+        end)
+    end
     if gim.trigger_applying or not cfg.gimmick_sync or not world_shared() then return end
     local addr = sdk.to_int64(args[2])
     local t_now = now()
@@ -6397,11 +6407,10 @@ function W.decode(data)
                     elseif fd[2] == "s" then
                         pcall(o.set_field, o, fd[1], v and perm_string(v) or nil)
                     else
-                        -- (modified build) an object the host had that couldn't be made here is left as
-                        -- this game's constructor made it: written as null it left the restored manager
-                        -- with a null container (a BitArray, a list) the game's update read later (c0000005)
-                        local x = v and objs[v] or empty_array(fd[3])
-                        if x or not v then pcall(o.set_field, o, fd[1], x) end
+                        -- (mod10: back to the original) mod5 left a field the host had but this game couldn't
+                        -- make as the constructor made it: the game's load then stopped at the first restored
+                        -- handler (MainGameFlowManager) and the guest never got into the host's world
+                        pcall(o.set_field, o, fd[1], (v and objs[v]) or empty_array(fd[3]))
                     end
                 end
             end
@@ -7217,22 +7226,29 @@ local function fade_watch(t_now)
         local ok_o, occ = false, false
         if up then ok_o, occ = pcall(up.call, up, "get_IsOccupiedByOther") end
         if il or pl or (ok_o and occ) then
-            fresh.lock_since = fresh.lock_since or t_now
+            if fresh.lock_since == nil then
+                fresh.lock_since = t_now
+                -- began right after an interaction of our own: our puzzle / item, not a stuck lock
+                fresh.lock_mine = t_now - (ext.own_interact_t or -100) < 3
+            end
             -- (modified build) unlocked by itself only right after a transition. Outside one, a long lock is
             -- most often a puzzle or an inspected item being used (the atoms, a dial): unlocked after 30 s,
             -- the player was taken out of it and stood frozen with the puzzle's controls still on screen.
             -- There it only says how to get out (Insert -> Unstick my controls).
             -- (stuck on arrival: the lock began in the first 20 s after our player appeared)
-            if armed and t_now - fresh.lock_since > 8 and fresh.lock_since - (me.loaded_at or 0) < 20 then
+            -- (mod8b) a lock that isn't ours (a partner's story step started a level flow here, a join) is
+            -- undone as in the original: after a transition in 8 s, otherwise in 30 s. Only one that began
+            -- with our own interaction is left alone.
+            if not fresh.lock_mine and t_now - fresh.lock_since > (armed and 8 or 30) then
                 fresh.lock_since = nil
                 ext.later(unlock_stuck_player)
-                say("player input was stuck after transition: unlocked")
-            elseif not armed and t_now - fresh.lock_since > 120 and not fresh.lock_hinted then
+                say(armed and "player input was stuck after transition: unlocked" or "player input was locked for 30 s outside a cutscene: unlocked")
+            elseif fresh.lock_mine and t_now - fresh.lock_since > 120 and not fresh.lock_hinted then
                 fresh.lock_hinted = true
                 say("your controls have been locked for 2 minutes: if you're stuck, Insert -> RE9 Co-op -> Unstick my controls")
             end
         else
-            fresh.lock_since, fresh.lock_hinted = nil, nil
+            fresh.lock_since, fresh.lock_hinted, fresh.lock_mine = nil, nil, nil
         end
     else
         fresh.lock_since = nil
@@ -7404,6 +7420,7 @@ ext.fresh_late = function(t_now)
         and (me.go_addr ~= fresh.load_go or t_now - fresh.t > 25) then
         fresh.world_on = false
         fresh.phase, fresh.t = "arrived", t_now
+        ext.world_tries = nil
         say("in the host's world (%d parts of it loaded)", fresh.subs)
         log.info(TAG .. "restored: " .. table.concat(fresh.restored or {}, ", "))
         if fresh.own_keys then say("from your own save instead (the host's wouldn't load): %s", table.concat(fresh.own_keys, ", ")) end
@@ -7417,15 +7434,13 @@ ext.fresh_late = function(t_now)
         if g then send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_WORLD), g.owner) end
         say("no piece of the host's world yet: asking again")
     end
-    if fresh.phase == "await_world" and t_now - fresh.t > 120 and fresh.play then
-        -- no world came: the new game in the host's chapter instead
-        say("the host's world: %d of %s pieces came", fresh.parts and fresh.parts.got or 0, tostring(fresh.parts and fresh.parts.total or "?"))
-        local play = fresh.play
-        fresh.phase, fresh.t, fresh.via, fresh.active = "starting", t_now, "newgame", true
-        ext.later(function()
-            if start_new_game(play[1], play[2]) then ext.fade_arm() else fresh.active, fresh.phase = false, nil end
-        end)
-        say("the host's world didn't come: starting in its chapter instead")
+    -- (mod11) no world yet: ask again every 30 s and wait at the menu. The original started a new game in
+    -- the host's chapter here: the guest came up far away, frozen, without the host's progress.
+    if fresh.phase == "await_world" and t_now - fresh.t > 60 and t_now - (fresh.reask_t or 0) > 30 then
+        fresh.reask_t = t_now
+        local g = guest_session()
+        if g then send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_WORLD), g.owner) end
+        say("the host's world: %d of %s pieces came, asking again", fresh.parts and fresh.parts.got or 0, tostring(fresh.parts and fresh.parts.total or "?"))
     end
     local on_title_now = title_controller() ~= nil
     -- the title menu now and then lets a Continue go by (the stand's host too, 2026-12-09): ask again
@@ -7439,17 +7454,18 @@ ext.fresh_late = function(t_now)
     end
     if fresh.phase == "loading_world" and me.go == nil and ((on_title_now and t_now - fresh.t > 45) or (t_now - fresh.t > 150)) then
         fresh.world_on = false
-        if fresh.play and on_title_now then
-            local play = fresh.play
-            fresh.phase, fresh.t, fresh.via, fresh.active = "starting", t_now, "newgame", true
+        -- (mod11) the host's world is loaded again from the start, never a new game in the host's chapter
+        -- (that came up far away and frozen). After 5 loads it waits at the menu and says so.
+        ext.world_tries = (ext.world_tries or 0) + 1
+        if fresh.world and on_title_now and ext.world_tries <= 5 then
+            fresh.phase, fresh.t = "loading_world", t_now
             ext.later(function()
-                if start_new_game(play[1], play[2]) then ext.fade_arm() else fresh.active, fresh.phase = false, nil end
+                if not start_world_load() then fresh.active, fresh.phase = false, nil end
             end)
-            say("couldn't continue into host's world: starting fresh in %s instead", play[1])
-            ext.fresh_started = true
-            -- once a session: the second fresh start stays (the host's world may not load here at all)
-            ext.fresh_fallback = not ext.fresh_rejoined
-            ext.fresh_rejoined = true
+            say("the host's world didn't load: loading it again (%d of 5)", ext.world_tries)
+        elseif fresh.world and on_title_now then
+            fresh.active, fresh.phase = false, "gave_up"
+            say("the host's world doesn't load here: send both re2_framework_log.txt files. Leave and join the lobby again to retry")
         else
             fresh.active, fresh.phase = false, nil
             say("the host's world didn't load: trying again")
@@ -7489,7 +7505,8 @@ ext.fresh_late = function(t_now)
             fresh.left_t = t_now
             store_kit("you left the session")
         end
-        if fresh.phase == "asked" or fresh.phase == "await_world" then fresh.phase = nil end
+        if fresh.phase == "asked" or fresh.phase == "await_world" or fresh.phase == "gave_up" then fresh.phase = nil end
+        ext.world_tries = nil
         return
     end
     fresh.left_t = nil

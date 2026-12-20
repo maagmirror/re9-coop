@@ -16,7 +16,7 @@
 > - **Crash en el menú / Title menu crash:** los textos del menú principal solo se escriben con el menú listo y cuando cambian; al darle Continue / Cargar / Nueva partida se dejan de tocar (antes se escribían cada frame y el juego crasheaba al destruir el menú).
 > - **Estabilidad (revisión completa / full crash audit, mod5):**
 >   - El invitado ya no libera, en cada guardado del host, objetos que el juego sigue usando (estáticos del juego y partes del mundo restaurado): causa probable de los crashes "de la nada".
->   - Al restaurar el mundo del host ya no se escribe null sobre contenedores que este juego no pudo recrear.
+>   - ~~Al restaurar el mundo del host ya no se escribe null sobre contenedores que este juego no pudo recrear.~~ Revertido en mod10: cortaba la carga del mundo del host (el invitado arrancaba de cero).
 >   - Copias de enemigos del compañero: no se despiertan ni se fuerzan a actualizar en zonas no cargadas, el juego las puede dormir (out-of-area activo), no se matan dormidas, y si no se pueden guardar recuperan su IA.
 >   - Cambio de personaje Leon/Grace **desactivado** por defecto (`char_swap` en la config): activaba capítulos enteros del juego y armaba a mano el contexto del jugador.
 >   - Escenas: solo se copia la cinemática del compañero si está a menos de 30 m.
@@ -27,7 +27,9 @@
 > - **Puzzles congelados / Frozen in puzzles (mod6):** el mod ya no "desbloquea" solo el control tras 30 s fuera de una transición (sacaba al jugador de puzzles largos, como los átomos, y quedaba congelado con los controles del puzzle en pantalla; ahora solo avisa a los 2 min). Los cambios de puzzles del compañero esperan a que termines tu interacción.
 > - **Estado final de puzzles / Final gimmick state (mod7):** un cambio de un puzzle/objeto que llegaba a menos de 0,5 s del anterior se perdía para siempre; ahora se reenvía. Al salir el compañero de un puzzle, tu copia queda en el estado final y no "en uso".
 > - **Unirse / Joining (mod8):** corregido un error de mod4: al arrancar desde el lobby el menú principal no se restauraba, el juego ignoraba el "Continuar" con el mundo del host y el invitado arrancaba de cero lejos y congelado.
-> - **Versión:** `0.17.2-mod8`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Control bloqueado / Locked controls (mod9):** vuelve el desbloqueo automático del original (8 s tras una transición, 30 s fuera de ella) para bloqueos que no son tuyos (pasos de historia del compañero, unirse). Solo se respeta el bloqueo que empieza justo cuando usaste algo a menos de 4 m (tu puzzle u objeto).
+> - **Unirse sin arranque de cero / No fresh-start fallback (mod11):** si el mundo del host no llega o no carga, el invitado lo pide y lo carga de nuevo (hasta 5 veces) en vez de arrancar de cero en el capítulo (lejos y congelado). Si aun así no carga, se queda en el menú y avisa.
+> - **Versión:** `0.17.2-mod11`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
