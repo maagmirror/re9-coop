@@ -43,7 +43,13 @@
 > - **Disparos del compañero más bajos / Quieter partner shots (mod27):** se escuchan como a 8 m de distancia como mínimo (más bajos que los tuyos), desde su dirección.
 > - **Zombis sincronizados / Zombie sync (mod28):** revertido un cambio de mod2 que dejaba al juego dormir las copias de los zombis del compañero (quedaban invisibles y cambiaban de dueño cada pocos segundos). Como el original, salvo que a más de 45 m no se copian.
 > - **Manos del compañero / Partner's hands (mod29):** en primera persona el cuerpo que ve el otro completa las piezas que el juego saca (manos) con las vistas en tercera persona.
-> - **Versión:** `0.17.2-mod29`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Pantalla negra al cambiar de vista / Black screen on view switch (mod30):** si la pantalla queda oscura 4 s después de cambiar primera/tercera persona en partida, se vuelve a aclarar.
+> - **Zombis que resucitan / Zombies coming back (mod31):** un zombi que mató el compañero ya no se da por muerto sin morir en tu juego (antes, tras 8 intentos); y la lista de muertos del compañero se guarda por capítulo (3 h), así una carga no los revive.
+> - **El host controla los enemigos / Host runs enemies (mod32):** el juego del host controla todo enemigo que tenga cargado mientras su jugador esté en pie; el invitado solo los que el host no tiene. Se terminan los cambios de dueño constantes (opción en el menú).
+> - **Cinemáticas al llegar / Cutscenes on arrival (mod33):** si el compañero vio una escena y estabas lejos, se te reproduce cuando llegás a ese lugar (20 m, hasta 15 min). El traslado automático de mod23 queda apagado por defecto.
+> - **Corrección automática / Auto-correction (mod34):** el chequeo de sincronización corre cada 90 s (antes 5 min) y además corrige los zombis: los muertos en el juego del host mueren en el del invitado.
+> - **Dar objetos / Give items (mod35):** "Give to partner (from here)" en el menú del mod (Insert), por si la opción no aparece en el inventario del juego; el log anota por qué no aparece.
+> - **Versión:** `0.17.2-mod35`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

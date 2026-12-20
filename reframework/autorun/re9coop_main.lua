@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod29" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod35" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -51,7 +51,8 @@ local cfg = {
     save_with_host = true,    -- the guest's game autosaves whenever the host's game saves
     revive = true,            -- a lethal hit downs you while your partner is with you; they get you up
     pickups_for_both = true,
-    cut_gather = true, -- (mod23) a partner's story cutscene brings us next to them and plays here too  -- ammo, healing, crafting items and enemy drops: each player picks up their own copy
+    host_enemies = true, -- (mod32) the host's game runs every enemy it has (no handovers by distance)
+    cut_gather2 = false, -- (mod23) a partner's story cutscene brings us next to them (mod33: off; it plays when we get there)
     recipe_sync = true,       -- a crafting recipe one player unlocks is unlocked for both
     respawn_at_partner = true, -- down and not got up in time: you come to next to your partner
     skip_together = true,     -- a cutscene one player skips is skipped for the other too
@@ -1611,6 +1612,7 @@ enemies_reset = function(scene_alive)
     foes.puppets, foes.hp_owner, foes.ctl_owner, foes.states, foes.joints = {}, {}, {}, {}, {}
     foes.index, foes.index_t, foes.skel_sent, foes.owner, foes.assigned, foes.presence = {}, 0, {}, {}, {}, {}
     foes.dead, foes.peer_dead, foes.peer_killed = {}, {}, {}
+    foes.dead_loaded, foes.dead_sig = nil, nil -- (mod31) reloaded from the file for the chapter
     foes.peer_kill_t, foes.peer_kill_tries, foes.dead_sent_peers, foes.next_dead_scan = {}, {}, {}, 0
 end
 
@@ -2007,6 +2009,13 @@ local function arbitrate(t_now)
             want_id = "HOST"
         else
             want_id = foes.owner_decision_multi(cur_id, dead_flag == true, foes.bosses[kind] == true, cands)
+            -- (mod32) the host runs every enemy its game has, while its player stands: handed to the guest by
+            -- distance, the guest's game dropped them a few seconds later and they came back to the host,
+            -- over and over (invisible zombies, kills lost, zombies back alive). The guest gets an enemy
+            -- only when the host's game doesn't have it, or the host is down. At 20-40 ms nobody feels it.
+            if cfg.host_enemies ~= false and not dead_flag and cands[1].here and not cands[1].down then
+                want_id = "HOST"
+            end
         end
         -- (mod21) an enemy keeps its owner at least 8 s (unless it died): its owner swapped every 0.5-2 s
         -- (a presence report a moment late made the owner's copy look gone), and each handover hid it
@@ -2265,8 +2274,11 @@ foes.kill_step = function(id, e, tries)
         go = okg and g or nil
         if go == nil then return tries, false end
     end
-    -- (modified build) asleep here (its area off): it dies once this game wakes it, not forced awake
-    if not go:call("get_UpdateSelf") then return tries, false end
+    -- (mod31: back to the original) asleep here: woken, it dies on the next try
+    if not go:call("get_UpdateSelf") then
+        pcall(go.call, go, "set_UpdateSelf", true)
+        return tries, false
+    end
     tries = tries + 1
     if foes.puppets[id] then release_puppet(id, true) end
     -- what it drops comes from the owner's game (see "enemy drops")
@@ -2286,14 +2298,58 @@ foes.kill_step = function(id, e, tries)
         pcall(hp.call, hp, "set_Invincible", false)
     end
     local cur = hp and hp:call("get_CurrentHitPoint") or 0
-    apply_damage(e, 0, math.max(1, cur) + 100, false, not boss or tries > 2)
+    -- (mod31) a hit held (a cutscene) isn't a try
+    if apply_damage(e, 0, math.max(1, cur) + 100, false, not boss or tries > 2) == false then return tries - 1, false end
     if tries >= 6 and not e.ctx:call("get_IsDead") and ctl then ctl_request(ctl, "requestKill") end
-    return tries, tries >= 8 or e.ctx:call("get_IsDead")
+    -- (mod31) done only once it's dead here (30 tries at most, was 8): after 8 it counted as done alive,
+    -- stayed alive in the host's world (the one saved) and came back later
+    return tries, e.ctx:call("get_IsDead") or tries >= 30
+end
+
+-- (mod31) the partner's dead, kept per chapter in a file (3 hours): a load screen cleared the list,
+-- and an enemy the partner killed where we weren't (not spawned here yet) came back alive
+foes.DEAD_FILE = "re9coop_partner_dead.json"
+foes.dead_store = function()
+    if me.chapter == "" then return end
+    local okr, sr = pcall(fs.read, foes.DEAD_FILE)
+    local okj, d = pcall(json.load_string, okr and sr or "")
+    d = (okj and type(d) == "table") and d or {}
+    local now_s = os.time()
+    for ch, e in pairs(d) do if type(e) ~= "table" or now_s - (e.t or 0) > 3 * 3600 then d[ch] = nil end end
+    local ids = {}
+    for id in pairs(foes.peer_dead or {}) do ids[#ids + 1] = id end
+    table.sort(ids)
+    local sig = me.chapter .. ":" .. table.concat(ids, ",")
+    if sig == foes.dead_sig then return end
+    foes.dead_sig = sig
+    d[me.chapter] = { t = now_s, ids = ids }
+    pcall(fs.write, foes.DEAD_FILE, json.dump_string(d))
+end
+foes.dead_load = function()
+    local okr, sr = pcall(fs.read, foes.DEAD_FILE)
+    local okj, d = pcall(json.load_string, okr and sr or "")
+    local e = okj and type(d) == "table" and d[me.chapter]
+    if type(e) ~= "table" or os.time() - (e.t or 0) > 3 * 3600 then return 0 end
+    local n = 0
+    for _, id in ipairs(e.ids or {}) do
+        if not foes.peer_dead[id] then foes.peer_dead[id] = true n = n + 1 end
+    end
+    return n
 end
 
 -- Before animation: spawn / put away / puppetize / keep awake / warp the enemies they own.
 local function enemies_tick(t_now)
     refresh_index(t_now)
+    -- (mod31) the partner's dead of this chapter come back after a load; the list is kept every 5 s
+    if foes.dead_loaded ~= me.chapter and me.chapter ~= "" then
+        foes.dead_loaded = me.chapter
+        local okn, n = pcall(foes.dead_load)
+        if okn and n > 0 then ext.dbg("%d enemies the partner killed here come back as dead", n) end
+    end
+    if t_now >= (foes.dead_store_t or 0) then
+        foes.dead_store_t = t_now + 5
+        pcall(foes.dead_store)
+    end
     local cm = character_manager()
     local rt = peer_render_time(t_now)
     local ok_my, my_pos = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
@@ -5765,7 +5821,7 @@ ext.cut_gui = function()
     -- (mod23) far from the partner (30 m): we're brought next to them first, then it plays here too (the
     -- scene's area is loaded there). Before, it didn't play here at all and the story went on without
     -- us. Not while down, dead or in a scene of our own; "Cutscenes: come to my partner" in the menu.
-    if mr and t >= mr.at and not mr.gathered and cfg.cut_gather ~= false and mr.pos and me.go
+    if mr and t >= mr.at and not mr.gathered and cfg.cut_gather2 ~= false and mr.pos and me.go
         and not me.down and not me.dead and t - mr.sent < 10 then
         local far = true
         pcall(function()
@@ -5780,6 +5836,33 @@ ext.cut_gui = function()
                 mr.at = t + 2.0 -- the area around us loads, then the scene
                 say("your partner's cutscene: bringing you to them")
                 return
+            end
+        end
+    end
+    -- (mod33) a partner's scene we were too far for plays here when we get to where it played (20 m),
+    -- once, within 15 minutes: the one who arrived first saw it and the others never did
+    if cut.later and t >= (cut.later_t or 0) then
+        cut.later_t = t + 1
+        local m1 = mediator()
+        local calm = me.go and m1 and not m1:call("get_IsPlayingCutScene") and not me.down and not me.dead
+            and not (ext.player_busy and ext.player_busy()) and (ext.settled == nil or ext.settled())
+        for id, lt in pairs(cut.later) do
+            if lt.chapter ~= me.chapter or t - lt.sent > 900 or (cut.played[id] and cut.played[id] > lt.sent) then
+                cut.later[id] = nil
+            elseif calm and lt.pos then
+                local okd, d = pcall(function() return (lt.pos - me.go:call("get_Transform"):call("get_Position")):length() end)
+                if okd and d < 20 then
+                    cut.later[id] = nil
+                    cut.mirroring = true
+                    local ok = pcall(M_PLAY.call, M_PLAY, m1, lt.id, lt.n, lt.label, lt.b, nil, nil)
+                    cut.mirroring = false
+                    if ok then
+                        cut.copied = cut.copied or {}
+                        cut.copied[lt.id] = t
+                        say("playing the cutscene your partner saw here")
+                    end
+                    break
+                end
             end
         end
     end
@@ -5800,6 +5883,10 @@ ext.cut_gui = function()
         if mr.gathered and ext.settled and not ext.settled() and t - mr.sent < 20 then
             cut.mirror, mr.at = mr, t + 0.5
             return
+        end
+        if not near and mr.pos and not (mine and t - mine < cut.REPLAY_WINDOW) then
+            cut.later = cut.later or {}
+            cut.later[mr.id] = { id = mr.id, n = mr.n, label = mr.label, b = mr.b, pos = mr.pos, sent = mr.sent, chapter = me.chapter }
         end
         if m and me.go and near and t - mr.at < 12 and t - mr.sent < 20 and not (mine and t - mine < cut.REPLAY_WINDOW) and current_event(m) ~= mr.id
             and not m:call("get_IsPlayingCutScene") then
@@ -6366,11 +6453,19 @@ end
             local param = sdk.to_managed_object(args[3])
             if not (self and param) then return end
             local okm, mode = pcall(param.call, param, "get_mode")
-            if not okm or mode ~= 0 then return end
             local oki, item_id = pcall(param.call, param, "get_ItemId")
             local id_str = oki and item_id and item_id:call("ToString")
+            local kind = id_str and select(2, item_info(id_str)) or nil
+            -- (mod35) why "Give to partner" isn't offered, once per item (the log says what to fix)
+            ext.give_why = ext.give_why or {}
+            local why_key = tostring(id_str) .. "|" .. tostring(mode)
+            if not ext.give_why[why_key] then
+                ext.give_why[why_key] = true
+                log.info(TAG .. string.format("give menu: item %s kind %s mode %s -> %s", tostring(id_str), tostring(kind), tostring(mode),
+                    (not okm or mode ~= 0) and "not the inventory's own menu" or (not GIVE_KINDS[kind] and "kind not giveable" or "offered")))
+            end
+            if not okm or mode ~= 0 then return end
             if not id_str then return end
-            local _, kind = item_info(id_str)
             if not GIVE_KINDS[kind] then return end
             local okc, list_obj = pcall(param.call, param, "get_CommandTypeList")
             local cur = okc and list_obj and elements(list_obj) or nil
@@ -8422,6 +8517,20 @@ local function report(ours, theirs, from, why)
             end
         end
         if cfg.gimmick_sync and gim.resend then ng = gim.resend(from, c.gim_ids or {}) end
+        -- (mod34) enemies dead here and alive there: the guest's copy is killed (the host's world is the
+        -- one that counts). A zombie the guest still saw and fought after the host's game had it dead.
+        local dead_ids = {}
+        for id, f in pairs(ours.foes or {}) do
+            local g = (theirs.foes or {})[id]
+            if f.d == 1 and g and g.d ~= 1 and #dead_ids < 200 then dead_ids[#dead_ids + 1] = id end
+        end
+        if #dead_ids > 0 then
+            local t = { string.pack("<Bs1H", MSG.ENEMIES_DEAD, me.chapter, #dead_ids) }
+            for _, id in ipairs(dead_ids) do t[#t + 1] = string.pack("<s1", id) end
+            send_ctrl(table.concat(t), from)
+            ng = ng + #dead_ids
+            say("sync check: told your partner %d enemy(ies) are dead", #dead_ids)
+        end
         if nf + ng > 0 then
             check.repairs = (check.repairs or 0) + 1
             say("sync check: sent your partner %d story step(s) and %d gimmick state(s) to catch up", nf, ng)
@@ -8490,7 +8599,7 @@ ext.check_late = function(t_now)
     -- after a fresh start (the host's world didn't load) at once: the story was only caught up
     if check.next_auto == nil then check.next_auto = t_now + (ext.fresh_started and 5 or 60) end
     if t_now >= check.next_auto and check.waiting == nil then
-        check.next_auto = t_now + 300
+        check.next_auto = t_now + 90 -- (mod34) every 90 s (was 5 minutes): differences are fixed sooner
         ext.fresh_started = nil
         request("automatic")
     end
@@ -10081,6 +10190,9 @@ local function apply_perspective(force)
     if ok then
         pcall(chk.call, chk, "switchProc")
         cs.persp_applied = key
+        -- (mod30) switched in the middle of play: the switch fades the screen out and, outside a load,
+        -- nothing faded it back (the screen stayed black). Checked 4 s later and faded in if still dark.
+        cs.persp_fade_t = now() + 4
     end
 end
 ext.apply_perspective = apply_perspective
@@ -10107,6 +10219,17 @@ ext.charsel_tick = function()
     end
     if me.go ~= nil and not (in_cutscene and in_cutscene()) then
         apply_perspective(false)
+    end
+    if cs.persp_fade_t and now() >= cs.persp_fade_t then
+        cs.persp_fade_t = nil
+        pcall(function()
+            local f = sdk.get_managed_singleton("app.FadeManager")
+            if me.go and f and f:call("isAnyFadeOut") and not (in_cutscene and in_cutscene()) then
+                pcall(f.call, f, "clearAllFade", 0.3, "re9coop")
+                for t = 0, 8 do pcall(f.call, f, "requestFadeIn", t, 0.3, nil, nil) end
+                say("the screen stayed black after changing the view: faded it in")
+            end
+        end)
     end
 end
 end)()
@@ -11618,6 +11741,27 @@ re.on_draw_ui(function()
         -- items are shared straight from the in-game Inventory context menu ("Give to partner"); keep text tip here
         if me.go then
             imgui.text("Tip: Open Inventory and select an item -> 'Give to partner' to drop it in both games.")
+            -- (mod35) the same from here, if the inventory's menu doesn't show it
+            if imgui.tree_node("Give to partner (from here)") then
+                if imgui.button("Refresh my items") then
+                    ext.later(function()
+                        local okl, l = pcall(ext.give.items)
+                        ext.give_list = okl and l or {}
+                        if not okl then say("couldn't read your items: %s", tostring(l)) end
+                    end)
+                end
+                for i, e in ipairs(ext.give_list or {}) do
+                    if i > 30 then break end
+                    if imgui.button("Give##gv" .. i) then
+                        ext.give.drop(e)
+                        ext.give_list = nil -- read again after (the stack is gone)
+                    end
+                    imgui.same_line()
+                    imgui.text(string.format("%s x%d", tostring(e.name), e.count or 0))
+                end
+                if ext.give_list and #ext.give_list == 0 then imgui.text("Nothing giveable (healing, ammo, materials, subweapons).") end
+                imgui.tree_pop()
+            end
         end
     elseif st.state == "creating" or st.state == "joining" then
         imgui.text("...")
@@ -11805,7 +11949,8 @@ re.on_draw_ui(function()
     c, v = imgui.checkbox("Save when the host saves (guest; an autosave)", cfg.save_with_host); if c then cfg.save_with_host, changed = v, true end
     c, v = imgui.checkbox("Go down instead of dying while your partner is with you", cfg.revive); if c then cfg.revive, changed = v, true end
     c, v = imgui.checkbox("Ammo, healing and materials: each player picks up their own", cfg.pickups_for_both); if c then cfg.pickups_for_both, changed = v, true end
-    c, v = imgui.checkbox("Cutscenes: come to my partner and watch it together", cfg.cut_gather ~= false); if c then cfg.cut_gather, changed = v, true end
+    c, v = imgui.checkbox("Cutscenes: come to my partner and watch it together", cfg.cut_gather2 ~= false); if c then cfg.cut_gather2, changed = v, true end
+    c, v = imgui.checkbox("Enemies: the host runs them all (steadier)", cfg.host_enemies ~= false); if c then cfg.host_enemies, changed = v, true end
     c, v = imgui.checkbox("Name tags", cfg.nametags); if c then cfg.nametags, changed = v, true end
     c, v = imgui.checkbox("Partner HUD card (top-right)", cfg.partner_hud); if c then cfg.partner_hud, changed = v, true end
     c, v = imgui.checkbox("Co-op lobby on Main Menu", cfg.title_coop_menu)
