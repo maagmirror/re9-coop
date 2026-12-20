@@ -41,7 +41,9 @@
 > - **Armas y disparos del compañero / Partner weapons & shots (mod25):** en primera persona el arma del compañero ya se manda (antes su copia no tenía arma); armas cuyo modelo está en un sub-objeto ahora se ven; los disparos usan el sonido de tu copia de esa misma arma si la llevás.
 > - **Cinemática cortada / Cut-off cutscene (mod26):** la cinemática del compañero ya no se corta al segundo en tu pantalla (la protección contra repetidas la confundía con una repetición).
 > - **Disparos del compañero más bajos / Quieter partner shots (mod27):** se escuchan como a 8 m de distancia como mínimo (más bajos que los tuyos), desde su dirección.
-> - **Versión:** `0.17.2-mod27`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Zombis sincronizados / Zombie sync (mod28):** revertido un cambio de mod2 que dejaba al juego dormir las copias de los zombis del compañero (quedaban invisibles y cambiaban de dueño cada pocos segundos). Como el original, salvo que a más de 45 m no se copian.
+> - **Manos del compañero / Partner's hands (mod29):** en primera persona el cuerpo que ve el otro completa las piezas que el juego saca (manos) con las vistas en tercera persona.
+> - **Versión:** `0.17.2-mod29`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

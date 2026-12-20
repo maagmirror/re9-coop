@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod27" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod29" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -1587,10 +1587,11 @@ local function set_ai(upd, go, on)
         if ok and d then pcall(d.call, d, "set_IsEnable", on) end
     end
     if not on then pcall(upd.call, upd, "set_DoorCandidate", nil) end
-    -- (modified build) the out-of-area driver stays on: off, the game could no longer put a copy to sleep
-    -- when its area unloaded here, and the copy went on updating there (c0000005 in the game's update)
+    -- (mod28: back to the original) a copy's out-of-area driver is off again: mod2 left it on, the game put
+    -- copies to sleep (invisible, frozen), and one handed to the partner was asleep there, counted as gone
+    -- and handed back every few seconds. Copies past FAR_OUT m are put away by the mod instead.
     local oa = go:call("getComponent(System.Type)", TYPE_OUT_OF_AREA)
-    if oa and on then oa:call("set_IsEnable", true) end
+    if oa then oa:call("set_IsEnable", on) end
 end
 
 local function release_puppet(id, restore_ai)
@@ -1632,7 +1633,7 @@ local function puppetize(id, e, wake)
     if not go:call("get_UpdateSelf") then
         pcall(go.call, go, "set_DrawSelf", false)
         -- (modified build) woken only near our player (its area loaded here); far, it waits asleep
-        if wake and foes.near_me(id) then go:call("set_UpdateSelf", true) end
+        if wake then go:call("set_UpdateSelf", true) end -- (mod28: original)
         return
     end
     local upd = e.ctx:call("get_CharacterUpdaterBase")
@@ -2225,7 +2226,7 @@ local function guard_suspend(args)
     local st = id and foes.states[id]
     local grace = st and foes.bosses[st.kind] and 5.0 or 1.5
     -- (modified build) only a copy near us is kept up: farther, the game's own suspend (an area going off) goes through
-    if st and not st.far and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace and foes.near_me(id) then
+    if st and not st.far and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace then -- (mod28: original, less the far copies)
         return sdk.PreHookResult.SKIP_ORIGINAL
     end
 end
@@ -2406,7 +2407,7 @@ local function enemies_tick(t_now)
         if not go:call("get_UpdateSelf") then
             -- (mod24) near us (our area is loaded there): woken again. Left asleep it stayed invisible
             -- for good while the partner fought it (the copy was never released: their stream goes on).
-            if has and not (st and st.far) and foes.near_me(id) then
+            if not (st and st.far) then -- (mod28: as the original, kept awake; far ones are put away)
                 pcall(go.call, go, "set_UpdateSelf", true)
             else
                 has = false
@@ -9501,6 +9502,34 @@ local function tick_send(t_now)
     if t_now >= me.next_appear_check then
         me.next_appear_check = t_now + 2
         local ok, a = pcall(read_appearance, me.go)
+        -- (mod29) in first person the game takes parts off our body (the hands among them) and draws its
+        -- own arms: the partner's copy of us had no hands. The parts seen in third person are kept per
+        -- character and the missing slots filled from them.
+        if ok and a then
+            pcall(function()
+                local fps = me.pc and me.pc:call("get_IsFPSCharacter") == true
+                if me.tps_parts == nil then -- kept in a file too: a player always in first person this session
+                    local okr, sr = pcall(fs.read, "re9coop_tps_parts.json")
+                    local okj, d = pcall(json.load_string, okr and sr or "")
+                    me.tps_parts = (okj and type(d) == "table") and d or {}
+                end
+                local key = tostring(a.kind) .. "|" .. tostring(a.skel)
+                if not fps then
+                    local keep = {}
+                    for _, pt in ipairs(a.parts) do keep[pt.slot] = pt end
+                    local before = json.dump_string(me.tps_parts[key] or {})
+                    me.tps_parts[key] = keep
+                    if json.dump_string(keep) ~= before then pcall(fs.write, "re9coop_tps_parts.json", json.dump_string(me.tps_parts)) end
+                elseif me.tps_parts[key] then
+                    local have = {}
+                    for _, pt in ipairs(a.parts) do have[pt.slot] = true end
+                    for slot, pt in pairs(me.tps_parts[key]) do
+                        if not have[slot] then a.parts[#a.parts + 1] = pt end
+                    end
+                    table.sort(a.parts, function(x, y) return x.slot < y.slot end)
+                end
+            end)
+        end
         if ok then
             local key = appearance_key(a)
             if key ~= me.appear_key then
