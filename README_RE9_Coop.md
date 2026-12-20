@@ -34,7 +34,8 @@
 > - **Congelado al usar objetos / Frozen after placing items (mod14-15):** "Recover a lost key item" (deja el objeto a tus pies para agarrarlo). Los pasos de historia y cambios de objetos del compañero esperan mientras estás en una interacción o cinemática (antes movían la historia en medio del evento y quedabas congelado).
 > - **Destrabar la historia / Unstick the story (mod15-16):** botones "Take my partner's story progress" (copia hacia adelante los pasos de historia del compañero) y "Play a cutscene again" (reproduce una cinemática que vio cualquiera de los dos y no se dio en tu juego; se guardan en `re9coop_cutscenes.json`).
 > - **Rehacer cerradura / Redo a lock (mod17):** "Redo a lock/slot next to me" vuelve a cerrar una cerradura o ranura cercana para usar el objeto de nuevo y que el juego haga su escena. "Open" lo deshace (mod18).
-> - **Versión:** `0.17.2-mod19`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Escenas congeladas / Frozen scenes (mod20):** las muertes y el daño de enemigos que llegan del compañero esperan mientras se juega cualquier evento del juego (no solo cinemáticas) o tu jugador está ocupado. Un zombi muerto en medio de una escena rompía la escena (congelada) o crasheaba.
+> - **Versión:** `0.17.2-mod20`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

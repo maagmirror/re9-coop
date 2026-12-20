@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod19" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod20" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -1586,6 +1586,35 @@ end
 ext.cutscene_near = function()
     if in_cutscene == nil then return false end
     if in_cutscene() then return true end
+    -- (mod20) any timeline event playing (an in-game scene the game doesn't call a cutscene: its actors are
+    -- enemies too), or our player held by the game: no kill or damage from the partner then. A zombie killed
+    -- in the middle of one dropped its weapon out of the scene's actor list and the game crashed / the
+    -- scene froze (Chap3_02, 2026-12-20, c0000005 in TimelineEventActorItem list after Cp_B000 onDead).
+    local t = now()
+    if t ~= (ext.ev_cache_t or -1) then
+        ext.ev_cache_t = t
+        local busy = false
+        pcall(function()
+            local m = sdk.get_managed_singleton("app.TimelineEventMediator")
+            local list = m and m:get_field("_ActiveEvents")
+            busy = list ~= nil and (list:call("get_Count") or 0) > 0
+        end)
+        if not busy and ext.player_busy then
+            local okb, b = pcall(ext.player_busy)
+            busy = okb and b == true
+        end
+        -- held at most 60 s in a row: an event that never ends (ambient) mustn't keep the partner's kills
+        -- out for good (the zombie they killed stayed alive here, the old desync)
+        if busy then
+            ext.ev_since = ext.ev_since or t
+            if t - ext.ev_since > 60 then busy = false end
+        else
+            ext.ev_since = nil
+        end
+        ext.ev_cache_v = busy
+        if busy then ext.cut_last = t end
+    end
+    if ext.ev_cache_v then return true end
     return now() - (ext.cut_last or -100) < 5
 end
 
