@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod6" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod7" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -3693,9 +3693,17 @@ local function gimmick_scan(t_now)
                 local echo = t_now - (gim.applied_at[id] or -10) < 3
                 local personal = false
                 for _, e in ipairs(entries) do if LOCAL_GIMMICK_STRUCTS[e[1]] then personal = true break end end
-                if old ~= nil and old ~= sig and not echo and not personal and #entries > 0 and t_now - (gim.sent_at[id] or -10) > 0.5 and #gim.out < 64 then
-                    gim.sent_at[id] = t_now
-                    gim.out[#gim.out + 1] = pack_gimmick(id, entries, false)
+                if old ~= nil and old ~= sig and not echo and not personal and #entries > 0 then
+                    if t_now - (gim.sent_at[id] or -10) > 0.5 and #gim.out < 64 then
+                        gim.sent_at[id] = t_now
+                        gim.out[#gim.out + 1] = pack_gimmick(id, entries, false)
+                    else
+                        -- (modified build) not sent yet (twice in 0.5 s, or a full queue): kept as unsent so a
+                        -- later pass sends it. It was dropped for good: leaving a puzzle changes it a few
+                        -- times in a few frames, and the partner's copy stayed on the in-between state
+                        -- ("in use", half done) and bugged them.
+                        gim.sig[id] = old
+                    end
                 end
             end
         end

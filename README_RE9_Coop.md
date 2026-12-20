@@ -25,7 +25,8 @@
 >   - Sonidos del cuerpo del compañero se reproducen en su posición (no pegados a su objeto); arma del compañero ya no escribe en articulaciones viejas; caché de articulaciones de enemigos expira a los 2 s; referencias de menú de inventario y de puertas retenidas.
 >   - Diagnóstico: `reframework/data/re9coop_debug.log` registra por qué una puerta deja de seguir al compañero y los intentos de matar enemigos que el compañero mató.
 > - **Puzzles congelados / Frozen in puzzles (mod6):** el mod ya no "desbloquea" solo el control tras 30 s fuera de una transición (sacaba al jugador de puzzles largos, como los átomos, y quedaba congelado con los controles del puzzle en pantalla; ahora solo avisa a los 2 min). Los cambios de puzzles del compañero esperan a que termines tu interacción.
-> - **Versión:** `0.17.2-mod6`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Estado final de puzzles / Final gimmick state (mod7):** un cambio de un puzzle/objeto que llegaba a menos de 0,5 s del anterior se perdía para siempre; ahora se reenvía. Al salir el compañero de un puzzle, tu copia queda en el estado final y no "en uso".
+> - **Versión:** `0.17.2-mod7`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
