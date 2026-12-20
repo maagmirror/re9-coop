@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod16" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod17" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -3666,6 +3666,63 @@ local function gimmick_contexts(t_now)
         if gim.cursor > #gim.contexts then gim.cursor = 1 end
     end
     return gim.contexts
+end
+
+-- (mod17) the gimmicks next to our player (5 m) with their lock state, and one put back to locked: an
+-- item put in while the partner's story moved the flow on opened the door, but the scene the game plays
+-- for it never came. Locked again, the item goes in again and the game plays it its own way.
+ext.near_gimmicks = function()
+    local out = {}
+    if me.go == nil then return out end
+    local mp = me.go:call("get_Transform"):call("get_Position")
+    for _, gc in ipairs(gimmick_contexts(now())) do
+        pcall(function()
+            local body = gc:call("get_BodyGameObject")
+            if body == nil then return end
+            local pos = body:call("get_Transform"):call("get_Position")
+            local d = (pos - mp):length()
+            if d > 5 then return end
+            local e = { gc = gc, id = context_id(gc), name = body:call("get_Name"), dist = d, fields = {} }
+            local list = gc:call("get_SDC"):get_field("_Structures")
+            for i = 0, (list and list:call("get_Count") or 0) - 1 do
+                local x = list:call("get_Item", i)
+                local tn = x and x:get_type_definition():get_full_name() or ""
+                if tn == T_BASE_DATA or tn:find("LockData", 1, true) then
+                    for _, f in ipairs({ "_IsDone", "_IsLock", "_IsInteracted", "_UnlockCount" }) do
+                        local okf, v = pcall(x.get_field, x, f)
+                        if okf and v ~= nil then e.fields[#e.fields + 1] = f:sub(2) .. "=" .. tostring(v) end
+                    end
+                end
+            end
+            out[#out + 1] = e
+        end)
+    end
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    return out
+end
+ext.relock_gimmick = function(gc)
+    local id = context_id(gc)
+    local list = gc:call("get_SDC"):get_field("_Structures")
+    for i = 0, (list and list:call("get_Count") or 0) - 1 do
+        local x = list:call("get_Item", i)
+        local tn = x and x:get_type_definition():get_full_name() or ""
+        if tn == T_BASE_DATA then
+            pcall(x.set_field, x, "_IsDone", false)
+            pcall(x.set_field, x, "_IsLock", true)
+            pcall(x.set_field, x, "_IsInteracted", false)
+            pcall(x.call, x, "onDirty")
+        elseif tn:find("LockData", 1, true) then
+            pcall(x.set_field, x, "_UnlockCount", 0)
+            pcall(x.call, x, "onDirty")
+        end
+    end
+    pcall(function()
+        local body = gc:call("get_BodyGameObject")
+        local lk = body:call("getComponent(System.Type)", sdk.typeof("app.GmLockV2"))
+        if lk then lk:set_field("_IsCurrLock", true) end
+    end)
+    if id then gim.applied_at[id] = now() end
+    say("put %s back to locked: use the item on it again", tostring(id))
 end
 
 local function pack_gimmick(id, entries, full)
@@ -11190,7 +11247,19 @@ re.on_draw_ui(function()
         imgui.same_line()
         if imgui.button("Check sync with partner") and ext.check then say("sync check: %s", ext.check.request("by hand")) end
         if imgui.button("Take my partner's story progress (stuck: a scene didn't play here)") and ext.check then
+            -- (mod17) the partner must be in the game, not still loading
             say("story: %s", ext.check.request("take"))
+        end
+        if me.go and ext.near_gimmicks and imgui.tree_node("Redo a lock/slot next to me (its scene never played)") then
+            imgui.text("Stand right at the lock / slot. Lock it again, then use the item on it again.")
+            if imgui.button("Look around me") then ext.later(function() local ok, l = pcall(ext.near_gimmicks); ext.near_list = ok and l or {} end) end
+            for i, e in ipairs(ext.near_list or {}) do
+                if i > 15 then break end
+                if imgui.button("Lock again##g" .. i) then ext.later(function() pcall(ext.relock_gimmick, e.gc) end) end
+                imgui.same_line()
+                imgui.text(string.format("%.1f m  %s  %s", e.dist, tostring(e.name), table.concat(e.fields, " ")))
+            end
+            imgui.tree_pop()
         end
         if ext.cut and imgui.tree_node("Play a cutscene again (one that didn't play here)") then
             imgui.text("Newest first. Only this chapter. Play the one that was missing, once.")
