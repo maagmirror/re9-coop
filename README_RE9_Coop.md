@@ -100,7 +100,8 @@
 >   - Los golpes y muertes de enemigos que llegan del compañero (y aparecer / guardar sus copias) se aplican dentro del ciclo del juego, como el resto de los cambios del mundo. Antes, matar a un zombi armado (`Cp_B000`) soltaba el arma en mal momento y el juego crasheaba (`c0000005`).
 >   - Un paso de historia que dio el juego del invitado y nunca llegó al del host ahora lo toma el host (solo hacia adelante, confirmado en dos chequeos). Antes solo se corregía al invitado: si una escena la hacía el compañero solo, la historia del host quedaba atrás y no se podía seguir. Se revisa a los 6 s de terminar una escena del invitado.
 >   - El log de diagnóstico ya no se llena con la misma línea repetida.
-> - **Versión:** `0.17.2-mod44`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Pantalla negra tras una cinemática / Black screen after a cutscene (mod45):** si la pantalla sigue negra 5 s después de terminar una escena, se aclara sola (antes solo tras saltarla, cambiar de capítulo o de vista). Botón "Fix black screen" en el menú del mod (Insert). Los pasos de historia del compañero esperan si uno de ellos acaba de empezar una escena.
+> - **Versión:** `0.17.2-mod45`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

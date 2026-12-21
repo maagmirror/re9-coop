@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod44" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod45" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -5469,11 +5469,17 @@ story_ctrl = function(from, kind, data)
     -- (mod15) also held while our player is in an interaction or a scene of its own (putting an item in,
     -- a puzzle, a cutscene): a partner's step written into the flow that runs it moved the flow on under
     -- the event, which never ended, and our player stood frozen. Applied once it's over (2 minutes at most).
-    if (ext.settled and not ext.settled()) or ext.story_hold() then
+    if (ext.settled and not ext.settled()) or ext.story_hold() or ext.scene_starting() then
         if #story.wait < 4096 then story.wait[#story.wait + 1] = { data, from } end
         return
     end
     pcall(apply_story, data, from)
+end
+
+-- (mod45) a scene began in the last 3 s (perhaps from the step just applied): the rest of a batch waits
+-- for its end. All were written in the same frame, moving the flow on under the scene that had just begun.
+ext.scene_starting = function()
+    return ext.cut ~= nil and now() - (ext.cut.started_t or -100) < 3
 end
 
 ext.story_hold = function()
@@ -5542,7 +5548,13 @@ story_late = function(t_now)
         local wait = story.wait
         story.wait = {}
         ext.later(function()
-            for _, d in ipairs(wait) do pcall(apply_story, d[1], d[2]) end
+            for _, d in ipairs(wait) do
+                if ext.scene_starting() then -- (mod45)
+                    story.wait[#story.wait + 1] = d
+                else
+                    pcall(apply_story, d[1], d[2])
+                end
+            end
         end)
         say("caught up with %d story steps from your partner", #wait)
     end
@@ -6172,6 +6184,12 @@ if M_PLAY then
         local t = now()
         local copied = cut.copied and cut.copied[id]
         cut.played[id] = t
+        -- (mod45) for the story's wait and the black screen watch
+        cut.started_t, cut.jump = t, false
+        pcall(function()
+            local l = sdk.to_managed_object(args[5]):call("ToString")
+            cut.jump = type(l) == "string" and l:find("GameJump", 1, true) ~= nil
+        end)
         if cut.mirroring or not world_shared() then return end
         if copied and t - copied < cut.REPLAY_WINDOW then
             -- (mod26) our story starting the copy we're watching right now (the partner's step came just
@@ -8365,6 +8383,73 @@ local function fade_watch(t_now)
     end
 end
 
+-- (mod45) the screen stayed black after a cutscene: its last fade-out is lifted by the story step that
+-- follows it, and in co-op that step may not run in this game (the scene was a copy of the partner's, or
+-- the flow had moved on). Only a skipped scene, a chapter change and a view switch were watched. For 90 s
+-- after a scene ends, a fade layer that wasn't down before it and stays down 5 s (20 s for a scene that
+-- jumps to another part) is lifted. Called directly, not through ext.later: the GUI update may be stopped.
+local black = { base = {}, t = 0 }
+black.layers = function(f)
+    local out = {}
+    for i = 0, 8 do
+        local ok, v = pcall(f.call, f, "isFadeOut", i)
+        if ok and v == true then out[i] = true end
+    end
+    return out
+end
+black.lift = function(f)
+    pcall(f.call, f, "clearAllFade", 0.3, "re9coop")
+    for i = 0, 8 do pcall(f.call, f, "requestFadeIn", i, 0.3, nil, nil) end
+end
+ext.black_fix = function() -- the menu's button
+    local f = sdk.get_managed_singleton("app.FadeManager")
+    if f then black.lift(f) end
+    say("faded the screen in by hand")
+end
+ext.black_watch = function(t_now)
+    if t_now < black.t then return end
+    black.t = t_now + 0.5
+    local f = sdk.get_managed_singleton("app.FadeManager")
+    if f == nil or me.go == nil then black.ended, black.since = nil, nil return end
+    if in_cutscene() then
+        black.playing, black.ended, black.since = true, nil, nil
+        return
+    end
+    local down = black.layers(f)
+    if black.playing then
+        black.playing, black.ended, black.n, black.logged = false, t_now, 0, false
+    end
+    if black.ended == nil or not world_shared() then
+        -- some rooms keep a layer down for good: one down for 10 s of normal play isn't the scene's (a
+        -- shorter one may be the fade that leads into the scene)
+        if black.ended == nil then
+            black.down_t = black.down_t or {}
+            black.base = {}
+            for i = 0, 8 do
+                black.down_t[i] = down[i] and (black.down_t[i] or t_now) or nil
+                if black.down_t[i] and t_now - black.down_t[i] >= 10 then black.base[i] = true end
+            end
+        end
+        return
+    end
+    local names = {}
+    for i in pairs(down) do if not black.base[i] then names[#names + 1] = i end end
+    table.sort(names)
+    if not black.logged and t_now - black.ended >= 3 then
+        black.logged = true
+        ext.dbg("3 s after a scene: fade layers down [%s], player busy %s", table.concat(names, ","), tostring(ext.player_busy()))
+    end
+    if t_now - black.ended > 90 then black.ended, black.since = nil, nil return end
+    local gm = sdk.get_managed_singleton("app.GuiManager")
+    if #names == 0 or me.dead or (gm and gm:call("get_ActiveGuiWithPause")) then black.since = nil return end
+    black.since = black.since or t_now
+    if t_now - black.since < (ext.cut and ext.cut.jump and 20 or 5) or black.n >= 5 then return end
+    black.since, black.n = nil, black.n + 1
+    black.lift(f)
+    ext.fade_arm() -- a control lock left by the same step is undone after 8 s
+    say("the screen stayed black after a cutscene (layers %s): faded it in", table.concat(names, ","))
+end
+
 ext.fresh_ctrl = function(from, kind, data)
     local st = session.status
     if kind == MSG.PLAY_REQ then
@@ -8627,6 +8712,7 @@ ext.fresh_late = function(t_now)
         say("the co-op playthrough didn't start: trying again")
     end
     if me.go then pcall(fade_watch, t_now) end
+    pcall(ext.black_watch, t_now) -- (mod45)
     local st = guest_session()
     if st == nil or not cfg.fresh_join then
         if fresh.active and fresh.phase == "playing" and fresh.left_t == nil then
@@ -12609,6 +12695,7 @@ re.on_draw_ui(function()
         imgui.text_colored(string.format("%d door(s) here are held by a scene that isn't playing: they can't be pushed open.", stuck), 0xFF40C0FF)
         if imgui.button("Free stuck doors") then ext.doors_fix.run() end
     end
+    if imgui.button("Fix black screen") and ext.black_fix then ext.black_fix() end -- (mod45)
     if imgui.button("Unstick my controls") and ext.unlock_stuck_player then
         ext.later(ext.unlock_stuck_player)
         say("your controls: input locks let go")
