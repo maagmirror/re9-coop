@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod43" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod44" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -1706,6 +1706,37 @@ local function ctl_request(ctl, method)
     return ok
 end
 
+-- (mod44) everything that hurts, kills, spawns or puts away an enemy runs inside the game's GUI update, as
+-- the other changes to the world do (see ext.jobs). It ran from REFramework's UpdateBehavior callback: a
+-- partner's killing hit on an armed zombie (Cp_B000) made it drop its weapon right there, and the game
+-- crashed freeing the weapon's data (addDamageHitPoint -> onDead -> dropWeapon, then the lock-on scan;
+-- 2026-12-20 and 2026-12-21, the same stack twice). key: a job of the same key still waiting is replaced.
+foes.todo, foes.todo_key = {}, {}
+foes.defer = function(key, id, e, fn)
+    local job = key and foes.todo_key[key]
+    if job then
+        job.e, job.fn = e, fn
+        return
+    end
+    if #foes.todo >= 2048 then return end
+    job = { key = key, id = id, e = e, fn = fn }
+    foes.todo[#foes.todo + 1] = job
+    if key then foes.todo_key[key] = job end
+end
+ext.foes_gui = function()
+    if #foes.todo == 0 then return end
+    local jobs = foes.todo
+    foes.todo, foes.todo_key = {}, {}
+    if not foes.active or me.go == nil then return end
+    for _, j in ipairs(jobs) do
+        -- only while it's still the same enemy (a load or a new context in between: dropped)
+        if foes.index[j.id] == j.e then
+            local ok, err = pcall(j.fn)
+            if not ok then say("enemy error: %s", tostring(err)) end
+        end
+    end
+end
+
 local function set_ai(upd, go, on)
     for _, getter in ipairs({ "get_ThinkDriver", "get_LockOnTargetDriver",
         "get_TurnDriver", "get_EvaluateNarrowAreaDriver", "get_LookbackDriver" }) do
@@ -1759,6 +1790,7 @@ enemies_reset = function(scene_alive)
     foes.dead_loaded, foes.dead_sig = nil, nil -- (mod31) reloaded from the file for the chapter
     foes.peer_kill_t, foes.peer_kill_tries, foes.dead_sent_peers, foes.next_dead_scan = {}, {}, {}, 0
     foes.handed, foes.own_ctl, foes.hidden = {}, {}, {} -- (mod37, mod39)
+    foes.todo, foes.todo_key = {}, {} -- (mod44)
 end
 
 -- Only after the spawn has completed with its AI on: turning AI off earlier leaves it asleep.
@@ -1875,9 +1907,12 @@ local function take_over(id)
     -- (the states entry with F_DEAD is dropped below, so the kill goes through peer_dead)
     if st and (st.flags or 0) & F_DEAD ~= 0 then foes.peer_dead[id] = true end
     if e and st and st.hp and st.hp > 0 then -- (mod39) 0 = the owner couldn't read it; a death comes as F_DEAD
-        local hp = e.ctx:call("get_HitPoint")
-        local cur = hp and hp:call("get_CurrentHitPoint") or 0
-        if cur > st.hp then apply_damage(e, 0, cur - st.hp, false, false) end
+        local want = st.hp
+        foes.defer(nil, id, e, function() -- (mod44)
+            local hp = e.ctx:call("get_HitPoint")
+            local cur = hp and hp:call("get_CurrentHitPoint") or 0
+            if cur > want then apply_damage(e, 0, cur - want, false, false) end
+        end)
     end
     if pup then release_puppet(id, true) end
     foes.states[id] = nil
@@ -2443,9 +2478,12 @@ enemy_ctrl = function(from, kind, data)
         if foes.test and id == foes.test.dst then id = foes.test.src end
         local e = foes.index[id]
         if e and foes.owner[id] ~= false and e.ctx:call("get_IsSpawn") then
-            apply_damage(e, which, dmg, b1 == 1, b2 == 1)
-            foes.stats.dmg_applied = foes.stats.dmg_applied + 1
-            if me.on_partner_hit then pcall(me.on_partner_hit, e) end
+            foes.defer(nil, id, e, function() -- (mod44)
+                if not e.ctx:call("get_IsSpawn") then return end
+                apply_damage(e, which, dmg, b1 == 1, b2 == 1)
+                foes.stats.dmg_applied = foes.stats.dmg_applied + 1
+                if me.on_partner_hit then pcall(me.on_partner_hit, e) end
+            end)
         elseif foes.owner[id] == false and not foes.test then
             -- (mod38) it changed hands while the hit was on its way: passed on to whoever runs it now
             -- (it was dropped: shots that hit and did nothing)
@@ -2705,8 +2743,15 @@ local function enemies_tick(t_now)
         -- Lua while the game still held it (a guest's game crashed 47 s after the first one).
         if e and foes.owner[id] == false and st.flags & F_DEAD ~= 0 and not st.killed and t_now >= (st.kill_t or 0) then
             st.kill_t = t_now + 0.5
-            st.kill_tries, st.killed = foes.kill_step(id, e, st.kill_tries or 0)
-            ext.dbg("enemy %s %s dead at partner: kill try %d -> %s", id:sub(1, 8), e.kind or "?", st.kill_tries or 0, st.killed and "dead here" or "not yet")
+            foes.defer("kill" .. id, id, e, function() -- (mod44)
+                if foes.states[id] ~= st or st.killed or foes.owner[id] ~= false then return end
+                local before = st.kill_tries
+                st.kill_tries, st.killed = foes.kill_step(id, e, before or 0)
+                -- (mod44) logged when something changed (one line every 0.5 s pushed all the rest out of the log)
+                if st.killed or st.kill_tries ~= before then
+                    ext.dbg("enemy %s %s dead at partner: kill try %d -> %s", id:sub(1, 8), e.kind or "?", st.kill_tries or 0, st.killed and "dead here" or "not yet")
+                end
+            end)
         end
         if e and foes.owner[id] == false and not st.killed then
             local pup = foes.puppets[id]
@@ -2728,9 +2773,10 @@ local function enemies_tick(t_now)
                     st.tries = (st.tries or 0) + 1
                     local ctl = spawn_control(e)
                     if ctl then
-                        ctl_request(ctl, st.tries % 2 == 1 and "requestSpawn" or "requestResume")
+                        local what = st.tries % 2 == 1 and "requestSpawn" or "requestResume"
+                        foes.defer("ctl" .. id, id, e, function() ctl_request(ctl, what) end) -- (mod44)
                     elseif ext.spawn_by_param then
-                        ext.spawn_by_param(id, e, st)
+                        foes.defer("ctl" .. id, id, e, function() ext.spawn_by_param(id, e, st) end)
                     end
                 end
             -- (mod37) put away after 2.5 s without the owner's stream (was 1 s): the owner stops sending the
@@ -2747,7 +2793,10 @@ local function enemies_tick(t_now)
             elseif not fresh and (pup or spawned) and (st.far or st.chapter ~= me.chapter or t_now - st.last > 2.5)
                 and not (st.flags & F_DEAD ~= 0 and ext.cutscene_near()) then
                 local ctl = spawn_control(e)
-                if ctl then ctl_request(ctl, st.flags & F_DEAD ~= 0 and "requestKill" or "requestSuspend") end
+                if ctl then
+                    local what = st.flags & F_DEAD ~= 0 and "requestKill" or "requestSuspend"
+                    foes.defer("ctl" .. id, id, e, function() ctl_request(ctl, what) end) -- (mod44)
+                end
                 -- (mod39) not put away (no spawn control): kept a hidden copy, not given its AI back - that
                 -- made a second zombie here, hunting us, that the partner never saw
                 if ctl == nil and pup then pcall(pup.go.call, pup.go, "set_DrawSelf", false) end
@@ -2761,12 +2810,15 @@ local function enemies_tick(t_now)
         local e = foes.index[id]
         if e and not foes.peer_killed[id] and t_now >= (foes.peer_kill_t[id] or 0) then
             foes.peer_kill_t[id] = t_now + 0.5
-            local tries, done = foes.kill_step(id, e, foes.peer_kill_tries[id] or 0)
-            if tries ~= (foes.peer_kill_tries[id] or 0) or done then
-                ext.dbg("enemy %s %s on partner's dead list: kill try %d -> %s", id:sub(1, 8), e.kind or "?", tries, done and "dead here" or "not yet")
-            end
-            foes.peer_kill_tries[id] = tries
-            if done then foes.peer_killed[id] = true end
+            foes.defer("peer_kill" .. id, id, e, function() -- (mod44)
+                if not foes.peer_dead[id] or foes.peer_killed[id] then return end
+                local tries, done = foes.kill_step(id, e, foes.peer_kill_tries[id] or 0)
+                if tries ~= (foes.peer_kill_tries[id] or 0) or done then
+                    ext.dbg("enemy %s %s on partner's dead list: kill try %d -> %s", id:sub(1, 8), e.kind or "?", tries, done and "dead here" or "not yet")
+                end
+                foes.peer_kill_tries[id] = tries
+                if done then foes.peer_killed[id] = true end
+            end)
         end
     end
     -- what's alive here: ours keep their AI; theirs become puppets (put away if they don't send it)
@@ -2789,7 +2841,7 @@ local function enemies_tick(t_now)
                     e.orphan_since = e.orphan_since or t_now
                     if t_now - e.orphan_since > orphan_limit then
                         local ctl = spawn_control(e)
-                        if ctl then ctl_request(ctl, "requestSuspend") end
+                        if ctl then foes.defer("ctl" .. id, id, e, function() ctl_request(ctl, "requestSuspend") end) end -- (mod44)
                         local pup_o = foes.puppets[id]
                         if ctl == nil and pup_o then pcall(pup_o.go.call, pup_o.go, "set_DrawSelf", false) end -- (mod39)
                         release_puppet(id, false)
@@ -2837,11 +2889,15 @@ local function enemies_tick(t_now)
             -- comes over on its own (F_DEAD) and plays here the game's way.
             if st.hp and st.hp > 0 and t_now >= (pup.hp_t or 0) then
                 pup.hp_t = t_now + 0.25
-                local okh, cur = pcall(function() return pup.e.ctx:call("get_HitPoint"):call("get_CurrentHitPoint") end)
-                if okh and type(cur) == "number" and cur > st.hp then
-                    apply_damage(pup.e, 0, cur - st.hp, false, false)
-                    foes.stats.hp_synced = (foes.stats.hp_synced or 0) + 1
-                end
+                local want = st.hp
+                foes.defer("hp" .. id, id, pup.e, function() -- (mod44)
+                    if foes.puppets[id] ~= pup then return end
+                    local okh, cur = pcall(function() return pup.e.ctx:call("get_HitPoint"):call("get_CurrentHitPoint") end)
+                    if okh and type(cur) == "number" and cur > want then
+                        apply_damage(pup.e, 0, cur - want, false, false)
+                        foes.stats.hp_synced = (foes.stats.hp_synced or 0) + 1
+                    end
+                end)
             end
         end
       end
@@ -5909,6 +5965,10 @@ if M_GUI_UPDATE then
         if not ok then say("item box error: %s", tostring(err)) end
         ok, err = pcall(gim.gui_tick)
         if not ok then say("gimmick error: %s", tostring(err)) end
+        if ext.foes_gui then -- (mod44) hits, deaths and spawns of shared enemies
+            ok, err = pcall(ext.foes_gui)
+            if not ok then say("enemy error: %s", tostring(err)) end
+        end
         if #ext.jobs > 0 then
             local jobs = ext.jobs
             ext.jobs = {}
@@ -8770,8 +8830,19 @@ local function mental_follow(theirs)
 end
 
 -- our side, as plain data (inside the game's GUI update: gimmick states come from store())
-local function digest()
+-- (mod44) story_only: just the story flows (the quick check after a scene, see story_repair)
+local function digest(story_only)
     local d = { chapter = me.chapter, t = os.time(), flows = {}, gims = {}, items = {}, foes = {}, puppets = {} }
+    d.own, d.cut = {}, in_cutscene() == true
+    for hash, value in pairs(story.flows() or {}) do
+        -- the steps this game took by itself, still where it left them
+        if value ~= 0 and story.own_val[hash] == value then d.own[tostring(hash)] = value end
+    end
+    if story_only then
+        d.why = "story"
+        for hash, value in pairs(story.flows() or {}) do d.flows[tostring(hash)] = value end
+        return d
+    end
     if me.go then
         local p = me.go:call("get_Transform"):call("get_Position")
         d.pos = { round(p.x), round(p.y), round(p.z) }
@@ -8949,6 +9020,43 @@ local function compare(a, b, who)
     return out, counts
 end
 
+-- (mod44) The host takes the story steps the guest's own game made and the host's never got. The check only
+-- moved the guest on: a scene the guest started alone (the host far, loading or in a scene of its own)
+-- left the host's story behind for good, and the host's world is the one that counts: nobody could go on
+-- unless the host did it all (Chap3_40, 2026-12-21: flow 2451384622 at 100 here, 300 in the guest's game).
+-- Forward only, only steps the guest's own game took, and only when two checks 8 s apart say the same
+-- (a step on its way isn't a lost one). At most 3 times for the same step.
+local function story_repair(ours, theirs, from)
+    local st = session.status
+    if not (st and st.is_host) or not cfg.story_sync or not world_shared() then return end
+    if theirs.chapter ~= me.chapter or ours.chapter ~= me.chapter then return end
+    local old, cand, t, n, waiting = check.behind or {}, {}, now(), 0, false
+    local calm = not ours.cut and not theirs.cut and #story.wait == 0 and (ext.settled == nil or ext.settled())
+        and not (ext.player_busy and ext.player_busy())
+    for h, w in pairs(theirs.own or {}) do
+        local v = (ours.flows or {})[h] or 0
+        if type(w) == "number" and w > v and (theirs.flows or {})[h] == w then
+            local c = old[h]
+            if c == nil or c.v ~= v or c.w ~= w or c.chapter ~= me.chapter then
+                c = { v = v, w = w, t = t, tries = 0, chapter = me.chapter }
+            end
+            cand[h] = c
+            if c.tries < 3 then
+                if calm and t - c.t >= 8 then
+                    c.tries, c.t = c.tries + 1, t
+                    story_ctrl(from, MSG.STORY_FWD, string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, tonumber(h), w))
+                    ext.dbg("story: flow %s was %d here, %d in the partner's game (their own step): taken", h, v, w)
+                    n = n + 1
+                end
+                waiting = true
+            end
+        end
+    end
+    check.behind = cand
+    check.recheck = waiting and t + 10 or nil
+    if n > 0 then say("story: took %d step(s) your partner made that never got here", n) end
+end
+
 -- both games end up with the report: the request carries our side, the partner compares it with theirs
 -- and answers with theirs (a partner's check used to leave nothing on the PC that was asked)
 local function report(ours, theirs, from, why)
@@ -8980,6 +9088,7 @@ local function report(ours, theirs, from, why)
     end
     if st and st.is_host and theirs.chapter == me.chapter and world_shared() then
         local nf, ng = 0, 0
+        story_repair(ours, theirs, from) -- (mod44)
         if cfg.story_sync then
             for i, e in ipairs(c.ahead or {}) do
                 if i > 100 then break end
@@ -9034,7 +9143,7 @@ local function request(why)
     if p == nil or p.id == LOOPBACK_ID then return "no partner" end
     check.waiting = { id = p.id, t = now(), why = why }
     ext.later(function()
-        local ok, d = pcall(digest)
+        local ok, d = pcall(digest, why == "story")
         if not ok then say("sync check failed here: %s", tostring(d)) end
         send_ctrl(string.pack("<Bs4", MSG.CHECK_REQ, ok and json.dump_string(d) or ""), p.id)
     end)
@@ -9046,10 +9155,15 @@ ext.check_ctrl = function(from, kind, data)
     if kind == MSG.CHECK_REQ then
         local okr, _, s = pcall(string.unpack, "<Bs4", data)
         ext.later(function()
-            local ok, d = pcall(digest)
+            local okj, theirs = pcall(json.load_string, okr and s or "")
+            local story_only = okj and type(theirs) == "table" and theirs.why == "story" -- (mod44)
+            local ok, d = pcall(digest, story_only)
             if not ok then say("sync check failed here: %s", tostring(d)) return end
             send_ctrl(string.pack("<Bs4", MSG.CHECK, json.dump_string(d)), from)
-            local okj, theirs = pcall(json.load_string, okr and s or "")
+            if story_only then
+                story_repair(d, theirs, from)
+                return
+            end
             if okj and type(theirs) == "table" then report(d, theirs, from, "asked by your partner") end
         end)
     elseif kind == MSG.CHECK then
@@ -9061,9 +9175,15 @@ ext.check_ctrl = function(from, kind, data)
         local _, s = string.unpack("<Bs4", data)
         ext.later(function()
             local okj, theirs = pcall(json.load_string, s)
-            local okd, ours = pcall(digest)
+            -- (mod44) a story-only answer has no gimmicks or enemies to compare
+            local story_only = okj and type(theirs) == "table" and theirs.why == "story"
+            local okd, ours = pcall(digest, story_only)
             if not (okj and okd and type(theirs) == "table") then
                 say("sync check failed: %s", tostring(not okd and ours or "the answer didn't read"))
+                return
+            end
+            if story_only then
+                story_repair(ours, theirs, from)
                 return
             end
             report(ours, theirs, from, w.why)
@@ -9079,11 +9199,23 @@ ext.check_late = function(t_now)
     end
     local st = session.status
     local p = partner_to_follow and partner_to_follow()
+    -- (mod44) the host looks again at the steps it seemed to miss
+    if st and st.is_host and check.recheck and t_now >= check.recheck and check.waiting == nil then
+        check.recheck = nil
+        if world_shared() and p and p.id ~= LOOPBACK_ID and p.chapter == me.chapter then request("story") end
+    end
     if not world_shared() or st == nil or st.is_host or p == nil or p.id == LOOPBACK_ID or p.chapter ~= me.chapter then
-        check.next_auto = nil
+        check.next_auto, check.cut_t = nil, nil
         return
     end
+    if in_cutscene() then check.cut_t = t_now end -- (mod44)
     if ext.settled and not ext.settled() then return end
+    -- (mod44) a scene has ended in the guest's game: the story is checked 6 s later, not at the next 90 s
+    if check.cut_t and t_now - check.cut_t > 6 and check.waiting == nil then
+        check.cut_t = nil
+        request("story")
+        return
+    end
     -- after a fresh start (the host's world didn't load) at once: the story was only caught up
     if check.next_auto == nil then check.next_auto = t_now + (ext.fresh_started and 5 or 60) end
     if t_now >= check.next_auto and check.waiting == nil then
