@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod48" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod50" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -4774,7 +4774,10 @@ sdk.hook(M_TRIGGER_PROCESS, function(args)
             local go = sdk.to_managed_object(args[3])
             local gp = go and go:call("get_Transform"):call("get_Position")
             local mp = me.go:call("get_Transform"):call("get_Position")
-            if gp and mp and (gp - mp):length() < 4 then ext.own_interact_t = now() end
+            if gp and mp and (gp - mp):length() < 4 then
+                ext.own_interact_t = now()
+                ext.dbg("we used %s", tostring(go:call("get_Name"))) -- (mod49)
+            end
         end)
     end
     if gim.trigger_applying or not cfg.gimmick_sync or not world_shared() then return end
@@ -5323,6 +5326,10 @@ progress_list = function()
 end
 
 sdk.hook(M_SET_PROGRESS, function(args)
+    -- (mod49) every story step in the log, alone too: what the game did before and after a scene that froze us
+    if me.go and now() - (me.loaded_at or 0) > 5 then
+        pcall(function() ext.dbg("story step: flow %d -> %d", sdk.to_int64(args[3]) & 0xFFFFFFFF, int32(sdk.to_int64(args[4]))) end)
+    end
     if not world_shared() or not cfg.story_sync then return end
     local hash = sdk.to_int64(args[3]) & 0xFFFFFFFF
     local value = int32(sdk.to_int64(args[4]))
@@ -7717,7 +7724,7 @@ local T_EQUIP = sdk.find_type_definition("app.InventoryEquipSlot")
 local T_SHORTCUT = sdk.find_type_definition("app.InventoryShortcutSlot")
 local EQUIP = { "Primary", "Secondary" }
 local SHORTCUTS = { "Equip_Up", "Equip_Up2", "Equip_Down", "Equip_Down2", "Equip_Left", "Equip_Left2", "Equip_Right", "Equip_Right2" }
-local PLAY_START, PLAY_KIT, PLAY_WORLD = 1, 2, 3
+local PLAY_START, PLAY_KIT, PLAY_WORLD, PLAY_PIECES = 1, 2, 3, 4 -- (mod50) PIECES: only those that didn't come
 -- not taken from the host's world: inventories (the guest's own things), achievements, flashlight settings
 local WORLD_KEEP = { InventoryManager = true, AchievementManager = true, LayeredParamManager = true }
 local WORLD_CHUNK = 16384
@@ -7765,22 +7772,46 @@ local function world_blob()
 end
 
 -- send our world to `to` (compressed, queued per recipient so 4-player joins never overwrite each other)
-local function send_world(to)
+-- (mod50) max_age: a joining partner's request takes the world packed at most that many seconds ago (asked
+-- twice, it was packed twice), and one on its way to them already isn't started over
+local function send_world(to, max_age)
     ext.later(function()
-        local ok, raw = pcall(world_blob)
-        if not ok then say("couldn't pack the world: %s", tostring(raw)) return end
-        local comp = net and net.compress and net.compress(raw) or nil
-        local blob = comp and ("\1" .. comp) or ("\0" .. raw)
-        fresh.world_tag = (fresh.world_tag % 60000) + 1
-        local chunks = {}
-        for i = 1, #blob, WORLD_CHUNK do chunks[#chunks + 1] = blob:sub(i, i + WORLD_CHUNK - 1) end
-        fresh.outs = fresh.outs or {}
+        fresh.outs, fresh.sent = fresh.outs or {}, fresh.sent or {}
+        if max_age then
+            for _, o in ipairs(fresh.outs) do
+                if o.to == to and now() - o.t0 < 20 then return end
+            end
+        end
+        local c = fresh.packed
+        if not (max_age and c and c.chapter == me.chapter and now() - c.t <= max_age) then
+            local ok, raw = pcall(world_blob)
+            if not ok then say("couldn't pack the world: %s", tostring(raw)) return end
+            local comp = net and net.compress and net.compress(raw) or nil
+            local blob = comp and ("\1" .. comp) or ("\0" .. raw)
+            fresh.world_tag = (fresh.world_tag % 60000) + 1
+            local chunks = {}
+            for i = 1, #blob, WORLD_CHUNK do chunks[#chunks + 1] = blob:sub(i, i + WORLD_CHUNK - 1) end
+            c = { tag = fresh.world_tag, chunks = chunks, size = #blob, t = now(), chapter = me.chapter }
+            fresh.packed = c
+            say("packing world for partner: %d KB -> %d KB (%d pieces)", #raw // 1024, #blob // 1024, #chunks)
+        end
         for i = #fresh.outs, 1, -1 do
             if fresh.outs[i].to == to then table.remove(fresh.outs, i) end
         end
-        fresh.outs[#fresh.outs + 1] = { to = to, tag = fresh.world_tag, chunks = chunks, next = 1, size = #blob, raw_size = #raw, t0 = now(), next_t = 0 }
-        say("packing world for partner: %d KB -> %d KB (%d pieces)", #raw // 1024, #blob // 1024, #chunks)
+        fresh.sent[to] = c
+        fresh.outs[#fresh.outs + 1] = { to = to, tag = c.tag, chunks = c.chunks, next = 1, size = c.size, t0 = now(), next_t = 0 }
     end)
+end
+-- (mod50) the pieces a partner says it lacks; false when it asks about a world we no longer have
+local function send_pieces(to, tag, list)
+    local c = (fresh.sent or {})[to]
+    if c == nil or c.tag ~= tag then return false end
+    fresh.outs = fresh.outs or {}
+    for _, o in ipairs(fresh.outs) do
+        if o.to == to then return true end -- still going out
+    end
+    fresh.outs[#fresh.outs + 1] = { to = to, tag = tag, chunks = c.chunks, order = list, next = 1, size = c.size, t0 = now(), next_t = 0 }
+    return true
 end
 ext.fresh_send_world = send_world
 
@@ -7805,15 +7836,23 @@ local function pump_world()
         elseif t >= (o.next_t or 0) then
             local cs = peer_conn_state(o.to)
             if not ((cs == 1 or cs == 2) and t - (o.t0 or t) < 15) then
-                local c = o.chunks[o.next]
-                if c == nil then
+                -- (mod50) a partner still at the menu or loading has nothing else coming: a piece every frame
+                -- (0.4 s, was 1.5 s); one who plays keeps room for the rest
+                local pr = peers[o.to]
+                local joining = #pr.snaps == 0 or t - (pr.last or 0) > 3
+                local idx = o.order and o.order[o.next] or (not o.order and o.next) or nil
+                local c = idx and o.chunks[idx]
+                if c == nil and o.order then
+                    table.remove(outs, i)
+                    say("sent %d missing piece(s) of your world again", #o.order)
+                elseif c == nil then
                     table.remove(outs, i)
                     say("sent your world to your partner (%d KB, %d pieces%s)", o.size // 1024, #o.chunks,
                         (o.waits or 0) > 0 and string.format("; Steam's queue was full %d times", o.waits) or "")
                 else
-                    local n = net.send(string.pack("<BI2I2I2s4", MSG.WORLD, o.tag, o.next, #o.chunks, c), true, CH_CTRL, o.to)
-                    if (n or 0) <= 0 then o.waits = (o.waits or 0) + 1 o.next_t = t + 0.5 -- (mod42) backs off
-                    else o.next = o.next + 1 o.next_t = t + 0.06 end -- (mod42) ~270 KB/s, room for the rest
+                    local n = net.send(string.pack("<BI2I2I2s4", MSG.WORLD, o.tag, idx, #o.chunks, c), true, CH_CTRL, o.to)
+                    if (n or 0) <= 0 then o.waits = (o.waits or 0) + 1 o.next_t = t + (joining and 0.1 or 0.5) -- (mod42) backs off
+                    else o.next = o.next + 1 o.next_t = joining and 0 or t + 0.06 end -- (mod42) ~270 KB/s, room for the rest
                 end
             end
         end
@@ -8468,6 +8507,84 @@ ext.player_busy = function()
     return busy
 end
 
+-- (mod49) What holds our player, written to reframework/data/re9coop_stuck.txt: who occupies it, its fields and
+-- the methods it has, the view mode, a grab, the gimmicks around. Only reads. In Chap3_05 the player stayed
+-- "occupied" after scene 351210 with nobody else in the game (2026-12-22): by what, the log didn't say.
+local stuck = { texts = {} }
+stuck.describe = function(out, title, o, methods)
+    out[#out + 1] = "== " .. title
+    if o == nil then out[#out + 1] = "  nil" return end
+    if type(o) ~= "userdata" then out[#out + 1] = "  " .. tostring(o) return end
+    local td = o:get_type_definition()
+    local n = 0
+    while td and n < 4 do
+        local tn = td:get_full_name()
+        if tn == "System.Object" or tn == "via.Component" or tn == "via.Behavior" then break end
+        n = n + 1
+        out[#out + 1] = "  [" .. tn .. "]"
+        for _, fd in ipairs(td:get_fields()) do
+            if not fd:is_static() then
+                local ft = fd:get_type()
+                local ftn = ft and ft:get_full_name() or "?"
+                -- plain values and objects only: other structs aren't read
+                local plain = ft and (ft:is_primitive() or ft:is_enum() or ftn == "System.String" or not ft:is_value_type())
+                if plain then
+                    local ok, v = pcall(fd.get_data, fd, o)
+                    local text = tostring(v)
+                    if ok and type(v) == "userdata" then
+                        local okt, vt = pcall(function() return v:get_type_definition():get_full_name() end)
+                        text = okt and vt or "object"
+                        local okn, nm = pcall(function()
+                            return vt == "via.GameObject" and v:call("get_Name") or v:call("get_GameObject"):call("get_Name")
+                        end)
+                        if okn and nm then text = text .. " '" .. tostring(nm) .. "'" end
+                    end
+                    out[#out + 1] = string.format("    %s = %s", fd:get_name(), ok and text or "unreadable")
+                end
+            end
+        end
+        if methods then
+            local names = {}
+            for _, m in ipairs(td:get_methods()) do names[#names + 1] = m:get_name() .. "/" .. m:get_num_params() end
+            out[#out + 1] = "    methods: " .. table.concat(names, " ")
+        end
+        td = td:get_parent_type()
+    end
+end
+ext.stuck_report = function(why)
+    local out = { string.format("#### %s %s %s: %s", os.date("%Y-%m-%d %H:%M:%S"), VERSION, tostring(me.chapter), why) }
+    local function add(title, fn, methods)
+        local ok, o = pcall(fn)
+        if not ok then out[#out + 1] = "== " .. title .. ": " .. tostring(o) return end
+        local okd, err = pcall(stuck.describe, out, title, o, methods)
+        if not okd then out[#out + 1] = "  stopped: " .. tostring(err) end
+    end
+    local up = me.go and me.go:call("getComponent(System.Type)", T_PLAYER_UPDATER)
+    local core, unit
+    pcall(function() core = up:call("get_OccupyBlackboardUnitCore") unit = core:call("get_Unit") end)
+    add("occupy unit", function() return unit end, true)
+    add("occupied by", function() return unit:call("get_OccupyTarget") end, true)
+    add("occupy core", function() return core end, true)
+    add("player updater", function() return up end)
+    add("level flow", function() return sdk.get_managed_singleton("app.LevelFlowManager") end)
+    add("scenes", function() return sdk.get_managed_singleton("app.TimelineEventMediator") end)
+    add("view", function() return sdk.get_managed_singleton("app.CharacterManager"):call("get_SwitchPlayerViewChecker") end)
+    add("first person", function() return me.pc:call("get_IsFPSCharacter") end)
+    add("view asked for by the mod", function() return cfg.perspective end)
+    add("grab", function() return ext.life and ext.life.grab and ext.life.grab.ctl end, true)
+    pcall(function()
+        out[#out + 1] = "== around us"
+        for _, e in ipairs(ext.near_gimmicks()) do
+            out[#out + 1] = string.format("  %.1f m %s %s %s %s", e.dist, tostring(e.name), tostring(e.id), tostring(e.kind), table.concat(e.fields, " "))
+        end
+    end)
+    local t = stuck.texts
+    t[#t + 1] = table.concat(out, "\n")
+    while #t > 6 do table.remove(t, 2) end -- the first one stays
+    fs.write("re9coop_stuck.txt", table.concat(t, "\n\n") .. "\n")
+    say("what holds your player: written to reframework/data/re9coop_stuck.txt")
+end
+
 -- (mod46) busy with something we began ourselves. A lock the story put on us isn't: it's often waiting for
 -- the very step or change that was being held back until it ended.
 ext.own_busy = function(secs)
@@ -8518,6 +8635,7 @@ local function fade_watch(t_now)
             if fresh.lock_since == nil then
                 fresh.lock_since = t_now
                 ext.dbg("controls locked: interact %s, pause %s, occupied %s", tostring(il), tostring(pl), tostring(ok_o and occ)) -- (mod46)
+                fresh.stuck_wrote = nil
                 -- began right after an interaction of our own: our puzzle / item, not a stuck lock
                 fresh.lock_mine = t_now - (ext.own_interact_t or -100) < 3
             end
@@ -8529,6 +8647,13 @@ local function fade_watch(t_now)
             -- (mod8b) a lock that isn't ours (a partner's story step started a level flow here, a join) is
             -- undone as in the original: after a transition in 8 s, otherwise in 30 s. Only one that began
             -- with our own interaction is left alone.
+            -- (mod49) twice per lock at most: while it may still be a normal scene, and once it surely isn't
+            local held = t_now - fresh.lock_since
+            local step = held > 20 and 2 or held > 1 and 1 or 0
+            if cfg.debug_log and step > (fresh.stuck_wrote or 0) and (fresh.stuck_n or 0) < 12 then
+                fresh.stuck_wrote, fresh.stuck_n = step, (fresh.stuck_n or 0) + 1
+                ext.later(function() ext.stuck_report(string.format("controls locked for %.0f s", held)) end)
+            end
             -- (mod46) a lock that isn't ours is mostly the story waiting for a step only the partner's game
             -- made: the two are compared after 5 s, not at the next 90 s (at most every 20 s)
             if not fresh.lock_mine and t_now - fresh.lock_since > 5 and t_now >= (fresh.lock_ask or 0)
@@ -8647,7 +8772,19 @@ ext.fresh_ctrl = function(from, kind, data)
         local _, what = string.unpack("<BB", data)
         -- (mod42) not while our own game is still loading (chapter unknown, the save handlers mid-restore:
         -- the guest got a half-built world or chapter ""). The guest asks again every few seconds.
-        if (what == PLAY_START or what == PLAY_WORLD)
+        if what == PLAY_PIECES then -- (mod50)
+            local n, pos, tag
+            tag, n, pos = string.unpack("<I2I2", data, 3)
+            local list = {}
+            for i = 1, math.min(n, 2000) do list[i], pos = string.unpack("<I2", data, pos) end
+            if not send_pieces(from, tag, list) then what = PLAY_WORLD else return end
+        end
+        -- (mod50) in a scene of ours: the world packed in the last 2 minutes goes out (their request was
+        -- dropped without a word, and they asked again only 30 s later)
+        local pk = fresh.packed
+        local have = pk and pk.chapter == me.chapter and now() - pk.t < 120 and now() - (me.loaded_at or 0) >= 5
+        local in_scene = in_cutscene and in_cutscene()
+        if (what == PLAY_START or what == PLAY_WORLD) and not (have and in_scene)
             and (me.chapter == "" or now() - (me.loaded_at or 0) < 5 or (in_cutscene and in_cutscene())) then
             return
         end
@@ -8658,9 +8795,9 @@ ext.fresh_ctrl = function(from, kind, data)
             local chapter = me.chapter:match("^(Chap%d+_%d%d)") or me.chapter
             send_ctrl(string.pack("<Bs1s1", MSG.PLAY, chapter, ok and d or ""), from)
             say("your partner starts a co-op playthrough in %s", chapter)
-            send_world(from)
+            send_world(from, in_scene and 120 or 8)
         elseif what == PLAY_WORLD then
-            send_world(from)
+            send_world(from, in_scene and 120 or 8)
         elseif what == PLAY_KIT then
             local ok, kit = pcall(read_kit)
             if ok then send_ctrl(string.pack("<Bs4", MSG.KIT, json.dump_string(kit)), from) end
@@ -8672,6 +8809,9 @@ ext.fresh_ctrl = function(from, kind, data)
         fresh.host, fresh.chapter, fresh.play = from, chapter, { chapter, difficulty }
         if has_own_save() then
             fresh.phase, fresh.t, fresh.asked_again = "await_world", now(), false
+            fresh.world_ready, fresh.ask_n, fresh.ask_t = false, 0, now()
+            -- (an old half-come world: from before the host restarted, its number may be used again)
+            if fresh.parts and now() - (fresh.parts.last_t or 0) > 20 then fresh.parts = nil end
             say("getting the host's world...")
             return
         end
@@ -8707,14 +8847,14 @@ ext.fresh_ctrl = function(from, kind, data)
             local flag = blob:byte(1)
             if flag == 1 then
                 blob = net and net.decompress and net.decompress(blob:sub(2)) or nil
-                if blob == nil then say("couldn't decompress the host's world") return end
+                if blob == nil then fresh.ask_t = 0 say("couldn't decompress the host's world") return end
             elseif flag == 0 then
                 blob = blob:sub(2)
             end
             local okj, enc = pcall(json.load_string, blob)
-            if not okj or type(enc) ~= "table" then say("the host's world didn't arrive whole") return end
+            if not okj or type(enc) ~= "table" then fresh.ask_t = 0 say("the host's world didn't arrive whole") return end
             local okd, roots, missing, objs = pcall(ext.worldx.decode, enc)
-            if not okd then say("couldn't unpack the host's world: %s", tostring(roots)) return end
+            if not okd then fresh.ask_t = 0 say("couldn't unpack the host's world: %s", tostring(roots)) return end
             -- (modified build) the previous world's objects are kept, never released. Released, they took a
             -- reference from objects the game holds: the game's own statics (never add_ref'd here) and
             -- children linked by set_field (which counts nothing), freed while the restored game used
@@ -8729,13 +8869,7 @@ ext.fresh_ctrl = function(from, kind, data)
             fresh.world, fresh.world_objs = roots, objs
             if #missing > 0 then say("the host's world: %d objects this game doesn't know", #missing) end
             if fresh.phase == "await_world" and me.go == nil then
-                fresh.active, fresh.phase, fresh.t = true, "loading_world", now()
-                if start_world_load() then
-                    ext.fade_arm()
-                    say("loading the host's world (%d KB; your own saves aren't touched)", #blob // 1024)
-                else
-                    fresh.active, fresh.phase = false, nil
-                end
+                fresh.world_ready = true -- (mod50) started from fresh_late once the menu takes it
             end
         end)
     elseif kind == MSG.KIT then
@@ -8823,38 +8957,62 @@ ext.fresh_late = function(t_now)
         end
         ext.world_tries = nil
         say("in the host's world (%d parts of it loaded)", fresh.subs)
+        if fresh.join_t then -- (mod50) where the time went
+            say("joined in %.0f s: %.1f s to get the world, the rest is the game's own loading", t_now - fresh.join_t, fresh.join_world or 0)
+            fresh.join_t = nil
+        end
         log.info(TAG .. "restored: " .. table.concat(fresh.restored or {}, ", "))
         if fresh.own_keys then say("from your own save instead (the host's wouldn't load): %s", table.concat(fresh.own_keys, ", ")) end
     end
-    -- over Steam the world (~0.7 MB) may take a while: asked again after 30 s if no piece came, the
-    -- new game only after 2 minutes (a guest who got none in 40 s got a new game in the host's chapter:
-    -- the host's dead enemies alive, no flashlight)
-    if fresh.phase == "await_world" and t_now - fresh.t > 30 and not fresh.asked_again and (fresh.parts == nil or fresh.parts.got == 0) then
-        fresh.asked_again = true
-        local g = guest_session()
-        if g then send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_WORLD), g.owner) end
-        say("no piece of the host's world yet: asking again")
+    -- (mod50) Waiting for the host's world. A piece that didn't come: asked for alone after 1 s without a new
+    -- one. Nothing at all: the whole again after 4 s, then every 5 s. (It was 30 s, then 60 s, and all of it
+    -- again: a guest sat at the menu for a minute, 2026-12-22.) Never a new game in the host's chapter (mod11:
+    -- the guest came up far away, frozen, without the host's progress).
+    if fresh.phase == "await_world" and not fresh.world_ready then
+        local pt, g = fresh.parts, guest_session()
+        if g and pt and pt.got > 0 and (pt.asks or 0) < 6 then
+            if t_now - math.max(pt.last_t or 0, pt.ask_t or 0) > 1 then
+                pt.asks, pt.ask_t = (pt.asks or 0) + 1, t_now
+                local miss = {}
+                for i = 1, pt.total do if pt.chunks[i] == nil then miss[#miss + 1] = string.pack("<I2", i) end end
+                send_ctrl(string.pack("<BBI2I2", MSG.PLAY_REQ, PLAY_PIECES, pt.tag, #miss) .. table.concat(miss), g.owner)
+                say("the host's world: %d of %d pieces missing, asking for them", #miss, pt.total)
+            end
+        elseif g and t_now - (fresh.ask_t or 0) > (fresh.ask_n == 0 and 4 or 5) then
+            fresh.parts = nil
+            fresh.ask_t, fresh.ask_n = t_now, (fresh.ask_n or 0) + 1
+            send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_WORLD), g.owner)
+            say("the host's world didn't come: asking again (%d)", fresh.ask_n)
+        end
     end
-    -- (mod11) no world yet: ask again every 30 s and wait at the menu. The original started a new game in
-    -- the host's chapter here: the guest came up far away, frozen, without the host's progress.
-    if fresh.phase == "await_world" and t_now - fresh.t > 60 and t_now - (fresh.reask_t or 0) > 30
-        and not (fresh.parts and t_now - (fresh.parts.last_t or 0) < 30) then -- (mod42) a slow one restarted forever
-        fresh.reask_t = t_now
-        local g = guest_session()
-        if g then send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_WORLD), g.owner) end
-        say("the host's world: %d of %s pieces came, asking again", fresh.parts and fresh.parts.got or 0, tostring(fresh.parts and fresh.parts.total or "?"))
+    -- (mod50) it's here: loaded as soon as the menu is ready. A menu that wasn't yet threw the world away
+    -- and the whole join began again.
+    if fresh.phase == "await_world" and fresh.world_ready and me.go == nil and t_now >= (fresh.start_t or 0) then
+        fresh.start_t = t_now + 0.3
+        ext.later(function()
+            if fresh.phase ~= "await_world" or not fresh.world_ready or me.go ~= nil or title_controller() == nil then return end
+            fresh.active, fresh.phase, fresh.t = true, "loading_world", now()
+            if start_world_load() then
+                fresh.world_ready = false
+                ext.fade_arm()
+                fresh.join_world = now() - (fresh.join_t or now())
+                say("loading the host's world (your own saves aren't touched)")
+            else
+                fresh.active, fresh.phase = false, "await_world"
+            end
+        end)
     end
     local on_title_now = title_controller() ~= nil
     -- the title menu now and then lets a Continue go by (the stand's host too, 2026-12-09): ask again
-    -- every 10 s while the menu is still up, before giving up on the host's world for a fresh chapter (where
+    -- every 4 s (mod50, was 10) while the menu is still up, before giving up on the host's world for a fresh chapter (where
     -- story caught up as flags left the guest's weapon put away)
     if fresh.phase == "loading_world" and me.go == nil and on_title_now and fresh.world_on
-        and t_now - (fresh.continue_t or fresh.t) > 10 and (fresh.continue_n or 0) < 3 then
+        and t_now - (fresh.continue_t or fresh.t) > 4 and (fresh.continue_n or 0) < 5 then
         fresh.continue_t, fresh.continue_n = t_now, (fresh.continue_n or 0) + 1
         local tfc = title_controller()
         if tfc and pcall(tfc.call, tfc, "onContinue") then say("the title menu didn't take Continue: again (%d)", fresh.continue_n) end
     end
-    if fresh.phase == "loading_world" and me.go == nil and ((on_title_now and t_now - fresh.t > 45) or (t_now - fresh.t > 150)) then
+    if fresh.phase == "loading_world" and me.go == nil and ((on_title_now and t_now - fresh.t > 30) or (t_now - fresh.t > 150)) then
         fresh.world_on = false
         -- (mod11) the host's world is loaded again from the start, never a new game in the host's chapter
         -- (that came up far away and frozen). After 5 loads it waits at the menu and says so.
@@ -8889,7 +9047,7 @@ ext.fresh_late = function(t_now)
         ext.later(skip_cutscene)
     end
     if t_now >= fresh.title_t then
-        fresh.title_t = t_now + 1
+        fresh.title_t = t_now + 0.3 -- (mod50, was 1)
         fresh.title = me.go == nil and title_controller() ~= nil
         if fresh.title then ext.from_title = true end -- (mod46) see ext.sync_late
     end
@@ -8933,11 +9091,12 @@ ext.fresh_late = function(t_now)
     fresh.left_t = nil
     if me.go == nil then
         -- at the main menu: ask the host where it is
-        if not fresh.active and fresh.title and (fresh.phase == nil or (fresh.phase == "asked" and t_now - fresh.t > 5)) then
+        if not fresh.active and fresh.title and (fresh.phase == nil or (fresh.phase == "asked" and t_now - fresh.t > 2.5)) then
             local prev_phase = fresh.phase
             local sent = send_ctrl(string.pack("<BB", MSG.PLAY_REQ, PLAY_START), st.owner)
             fresh.phase, fresh.t = "asked", t_now
             if prev_phase == nil then
+                fresh.join_t = t_now
                 say("asking host %s to start co-op playthrough...", tostring(st.owner))
             end
             local _ = sent
@@ -12948,6 +13107,9 @@ re.on_draw_ui(function()
         if imgui.button("Free stuck doors") then ext.doors_fix.run() end
     end
     if imgui.button("Fix black screen") and ext.black_fix then ext.black_fix() end -- (mod45)
+    if imgui.button("Write what holds me (stuck report)") and ext.stuck_report then
+        ext.later(function() ext.stuck_report("by hand") end)
+    end
     if imgui.button("Unstick my controls") and ext.unlock_stuck_player then
         ext.later(ext.unlock_stuck_player)
         say("your controls: input locks let go")

@@ -117,7 +117,9 @@
 >   - Si una escena trabada no se puede saltar, los pasos pendientes del compañero entran igual.
 >   - Un arma del compañero cuyo modelo falta en tu juego se muestra con el modelo de una tuya.
 >   - Autoguardado de seguridad del host cada 10 min sin guardar, en un momento tranquilo (ranura Auto, nunca una manual; opción en el menú).
-> - **Versión:** `0.17.2-mod48`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Informe de traba / Stuck report (mod49):** cuando los controles quedan tomados, el mod escribe en `reframework/data/re9coop_stuck.txt` qué los retiene; el log anota cada paso de historia y cada interacción. Es solo diagnóstico.
+> - **Entrar más rápido / Faster join (mod50):** si falta un pedazo del mundo del host se pide solo ese, tras 1 s (antes se esperaban 30 a 60 s y se pedía todo de nuevo); el host responde aunque esté en una cinemática; el mundo se manda en menos de medio segundo a quien está en el menú; si el menú todavía no estaba listo, ya no se empieza de cero. El log del invitado dice cuánto tardó.
+> - **Versión:** `0.17.2-mod50`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
