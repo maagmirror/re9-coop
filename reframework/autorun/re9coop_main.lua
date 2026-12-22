@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod54" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod55" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -1673,6 +1673,9 @@ local foes = {
     -- launcher, sandstorm, phases), D110 (weak points, battle cycles), B052 (blood-fog core), C610 (phase attacks)
     bosses = { cp_B700 = true, cp_C100 = true, cp_B800 = true, cp_C510 = true, cp_C900 = true, cp_D100 = true, cp_D110 = true,
         cp_B052 = true, cp_C610 = true },
+    -- (mod55) fought like a boss, but several in a chapter: one player runs it for the whole fight and it's never
+    -- hidden or put away for a gap in the stream; far ones still have no copy (unlike bosses)
+    elites = { cp_B805 = true },
     stats = { sent = 0, puppets = 0, owned = 0, dmg_sent = 0, dmg_applied = 0, handovers = 0 },
     -- (modified build) a partner's enemy gets a copy here only within FAR_IN m of our player and loses it
     -- past FAR_OUT m (see enemies_tick)
@@ -1682,6 +1685,16 @@ local foes = {
     -- land on src. { src = id, dst = id, offset = Vector3f? }
     test = nil,
 }
+
+foes.big = function(kind) return foes.bosses[kind or ""] == true or foes.elites[kind or ""] == true end
+-- (mod55) a cutscene here (and 2 s after): the story has the enemies. No copy is made, moved, hidden, spawned or
+-- put away and none changes hands: the boss of 351700 was handed over twice while it played.
+foes.scene_hold = function()
+    if in_cutscene and in_cutscene() then foes.scene_t = now() end
+    -- one the story has asked for and that is still getting its actors ready (20 s at most, see cut.watch_stuck)
+    if ext.cut and ext.cut.asked then foes.scene_t = now() end
+    return now() - (foes.scene_t or -100) < 2
+end
 
 local function nullable_vec3(v)
     local n = ValueType.new(T_NV3)
@@ -1803,6 +1816,7 @@ local function release_puppet(id, restore_ai)
         -- (mod37) and drawn: a copy hidden for a gap in the stream got its AI back invisible when it came
         -- to us (the invisible zombies that hit you)
         pcall(pup.go.call, pup.go, "set_DrawSelf", true)
+        if pup.slept then pcall(pup.go.call, pup.go, "set_UpdateSelf", true) end -- (mod55) put to sleep by us
         if foes.hidden then foes.hidden[id] = nil end
     else
         -- (mod39) left with its AI off and maybe hidden: put right if it ever comes to us
@@ -1859,9 +1873,11 @@ local function puppetize(id, e, wake)
         if go == nil then return end
     end
     if not go:call("get_UpdateSelf") then
-        pcall(go.call, go, "set_DrawSelf", false)
+        if not foes.big(e.kind) then pcall(go.call, go, "set_DrawSelf", false) end -- (mod55)
         foes.hidden = foes.hidden or {}
         foes.hidden[id] = true -- (mod39) shown again if it comes to us
+        foes.was_copy = foes.was_copy or {}
+        foes.was_copy[id] = true
         -- (modified build) woken only near our player (its area loaded here); far, it waits asleep
         if wake then go:call("set_UpdateSelf", true) end -- (mod28: original)
         return
@@ -1874,12 +1890,14 @@ local function puppetize(id, e, wake)
     if s and s.pos then
         local cm = character_manager()
         if cm then pcall(cm.call, cm, WARP_SIG, e.ctx:call("get_ID"), nullable_vec3(s.pos), nullable_quat(s.rot)) end
-    else
+    elseif not foes.big(e.kind) then
         pcall(go.call, go, "set_DrawSelf", false)
     end
     local hp = e.ctx:call("get_HitPoint")
     local pup = { e = e, ctl = ctl, go = go, upd = upd, kind = e.kind, hp_addr = addr(hp), ctl_addr = addr(ctl) }
     foes.puppets[id] = pup
+    foes.was_copy = foes.was_copy or {}
+    foes.was_copy[id] = true
     if pup.hp_addr ~= 0 then foes.hp_owner[pup.hp_addr] = id end
     if pup.ctl_addr ~= 0 then foes.ctl_owner[pup.ctl_addr] = id end
 end
@@ -1963,7 +1981,7 @@ local function take_over(id)
     -- so it saw it out of its area and put it away / to sleep a few seconds later, by our player: gone
     -- here, handed back, copied, handed over again (the "guest gone" swaps in the log, every few seconds)
     -- (the guest only: the host's world is the one the enemies come from)
-    if e and not foes.arbiter and (pup ~= nil or st ~= nil) and not (st and (st.flags or 0) & F_DEAD ~= 0) and not foes.peer_dead[id] then
+    if e and (not foes.arbiter or foes.big(e.kind)) and (pup ~= nil or st ~= nil) and not (st and (st.flags or 0) & F_DEAD ~= 0) and not foes.peer_dead[id] then
         foes.handed = foes.handed or {}
         foes.own_ctl = foes.own_ctl or {}
         local old = foes.handed[id]
@@ -1986,7 +2004,37 @@ foes.unhide = function(id, e)
         local upd = e.ctx:call("get_CharacterUpdaterBase")
         if upd and go then set_ai(upd, go, true) end
         if go then go:call("set_DrawSelf", true) end
+        if go and e.slept then go:call("set_UpdateSelf", true) end -- (mod55)
+        e.slept = nil
     end)
+end
+
+-- (mod55) an enemy near our player that is awake and not drawn: ours that was a copy once is shown (its AI hunts
+-- us), a copy let go hidden is put to sleep. One we never touched is only written down: the game may want it so.
+foes.see_check = function(id, e, t)
+    local go = e.ctx:call("get_GameObject")
+    if go == nil or foes.puppets[id] or e.ctx:call("get_IsDead") or go:call("get_DrawSelf") or not go:call("get_UpdateSelf") then
+        e.unseen = nil
+        return
+    end
+    local d = foes.dist_me(e)
+    if d == nil or d > 40 then e.unseen = nil return end
+    e.unseen = e.unseen or t
+    if t - e.unseen < 2 then return end
+    if foes.owner[id] == false then
+        go:call("set_UpdateSelf", false)
+        foes.hidden = foes.hidden or {}
+        foes.hidden[id], e.slept = true, true
+        ext.dbg("enemy %s %s: hidden copy %.0f m from us put to sleep", id:sub(1, 8), tostring(e.kind), d)
+    elseif foes.was_copy and foes.was_copy[id] then
+        go:call("set_DrawSelf", true)
+        local upd = e.ctx:call("get_CharacterUpdaterBase")
+        if upd then set_ai(upd, go, true) end
+        ext.dbg("enemy %s %s: ours and invisible %.0f m from us: shown", id:sub(1, 8), tostring(e.kind), d)
+    elseif not e.unseen_told then
+        e.unseen_told = true
+        ext.dbg("enemy %s %s: awake and not drawn %.0f m from us, not our doing", id:sub(1, 8), tostring(e.kind), d)
+    end
 end
 
 -- (mod37) our player's distance to an enemy of ours, nil if unknown
@@ -2125,7 +2173,7 @@ local function send_owned(t_now)
                     if s then d = math.min(d, (pos - s.pos):length()) end
                 end
                 if d == 1e9 then d = 0 end
-                local boss = foes.bosses[e.kind] == true
+                local boss = foes.big(e.kind)
                 live[#live + 1] = { id = id, e = e, go = go, pos = pos, d = boss and -1000 or d, boss = boss }
             end
         end
@@ -2300,6 +2348,7 @@ end
 local function arbitrate(t_now)
     if t_now < foes.next_arbitrate then return end
     foes.next_arbitrate = t_now + 0.5
+    if foes.scene_hold() then return end -- (mod55)
     local ok_my, my = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
     if not ok_my or my == nil then return end
     local me_down = me.down == true or me.dead == true
@@ -2307,7 +2356,11 @@ local function arbitrate(t_now)
     for pid, p in pairs(foes.chapter_peers) do
         local s = #p.snaps > 0 and p.snaps[#p.snaps]
         if s then
-            plist[#plist + 1] = { id = pid, pos = s.pos, down = ((p.flags or 0) & (FLAG_DOWN | 1024)) ~= 0 }
+            -- (mod55) in a cutscene (60 s at most): the enemies around them don't change hands
+            local sc = (p.flags or 0) & FLAG_CUTSCENE ~= 0
+            p.scene_from = sc and (p.scene_from or t_now) or nil
+            plist[#plist + 1] = { id = pid, pos = s.pos, down = ((p.flags or 0) & (FLAG_DOWN | 1024)) ~= 0,
+                scene = sc and t_now - p.scene_from < 60 }
         end
     end
     local per_peer = {}
@@ -2354,7 +2407,7 @@ local function arbitrate(t_now)
             -- only hunts the player of the game running it, so the guest's zombies walked off to the host.)
             local cur_for = cur_id
             if cur_for == nil and cands[1].here and not cands[1].down then cur_for = "HOST" end
-            want_id = foes.owner_decision_multi(cur_for, dead_flag == true, foes.bosses[kind] == true, cands)
+            want_id = foes.owner_decision_multi(cur_for, dead_flag == true, foes.big(kind), cands)
             if cfg.host_runs_all == true and not dead_flag and cands[1].here and not cands[1].down then
                 want_id = "HOST"
             end
@@ -2368,6 +2421,11 @@ local function arbitrate(t_now)
         if want_id ~= cur_id and cur_id ~= nil and not dead_flag and cur_ok
             and (t_now - (foes.assigned_t[id] or -100) < 8 or (rep_late and foes.presence_t ~= nil and t_now - (foes.presence_t[cur_id] or -100) < 10)) then
             want_id = cur_id
+        end
+        if want_id ~= cur_id and cur_id ~= nil and not dead_flag then -- (mod55)
+            for _, pp in ipairs(plist) do
+                if pp.scene and (pos - pp.pos):length() < 40 then want_id = cur_id end
+            end
         end
         -- (mod37) an enemy the host's game spawned itself was the host's (foes.owner) but never in
         -- foes.assigned, so the guest was never told: had its game spawned it too before the host's
@@ -2597,10 +2655,10 @@ sdk.hook(M_ADD_RHP, forward_damage(1), nil)
 -- Our own spawn logic puts enemies away by its rules (e.g. a wave spawner every ~10 s, or us being far
 -- from the spawn area). While the owner still has the enemy, refuse.
 local function guard_suspend(args)
-    if foes.self_call or not foes.active then return end
+    if foes.self_call or not foes.active or foes.scene_hold() then return end
     local id = foes.ctl_owner[sdk.to_int64(args[2])]
     local st = id and foes.states[id]
-    local grace = st and foes.bosses[st.kind] and 5.0 or 1.5
+    local grace = st and foes.big(st.kind) and 5.0 or 1.5
     -- (modified build) only a copy near us is kept up: farther, the game's own suspend (an area going off) goes through
     if st and not st.far and st.flags & F_SPAWNED ~= 0 and now() - st.last < grace
         and not ext.cutscene_near() then -- (mod28: original, less the far copies; mod39: the story takes its actors)
@@ -2755,6 +2813,7 @@ local function enemies_tick(t_now)
     end
     pcall(foes.handed_tick, t_now) -- (mod37)
     local cm = character_manager()
+    local scene = foes.scene_hold() -- (mod55)
     local rt = peer_render_time(t_now)
     local ok_my, my_pos = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
     if not ok_my then my_pos = nil end
@@ -2795,7 +2854,7 @@ local function enemies_tick(t_now)
                 end
             end)
         end
-        if e and foes.owner[id] == false and not st.killed then
+        if e and foes.owner[id] == false and not st.killed and not scene then
             local pup = foes.puppets[id]
             local spawned = e.ctx:call("get_IsSpawn")
             if pup and not spawned then -- put to sleep anyway: let go, it gets respawned below
@@ -2816,7 +2875,7 @@ local function enemies_tick(t_now)
                     local ctl = spawn_control(e)
                     if ctl then
                         local what = st.tries % 2 == 1 and "requestSpawn" or "requestResume"
-                        foes.defer("ctl" .. id, id, e, function() ctl_request(ctl, what) end) -- (mod44)
+                        foes.defer("ctl" .. id, id, e, function() if foes.owner[id] == false then ctl_request(ctl, what) end end) -- (mod44, mod55)
                     elseif ext.spawn_by_param then
                         foes.defer("ctl" .. id, id, e, function() ext.spawn_by_param(id, e, st) end)
                     end
@@ -2832,12 +2891,23 @@ local function enemies_tick(t_now)
                 foes.assigned[id] = "HOST"
                 set_owner(id, true)
                 ext.dbg("enemy %s %s: its owner went silent, the host runs it", id:sub(1, 8), tostring(st.kind))
+            elseif foes.big(e.kind) and spawned and not st.far and st.chapter == me.chapter and st.flags & F_DEAD == 0 then
+                -- (mod55) a boss up here whose owner doesn't send it: never put away (that was the invisible
+                -- boss). The host runs it from now on; at a guest it waits, seen, for the host's word.
+                if foes.arbiter and t_now - st.last > 2.5 then
+                    foes.assigned[id] = "HOST"
+                    foes.assigned_t = foes.assigned_t or {}
+                    foes.assigned_t[id] = t_now
+                    foes.next_full_owners = 0
+                    set_owner(id, true)
+                    ext.dbg("enemy %s %s: its owner doesn't have it up, the host runs it", id:sub(1, 8), tostring(st.kind))
+                end
             elseif not fresh and (pup or spawned) and (st.far or st.chapter ~= me.chapter or t_now - st.last > 2.5)
                 and not (st.flags & F_DEAD ~= 0 and ext.cutscene_near()) then
                 local ctl = spawn_control(e)
                 if ctl then
                     local what = st.flags & F_DEAD ~= 0 and "requestKill" or "requestSuspend"
-                    foes.defer("ctl" .. id, id, e, function() ctl_request(ctl, what) end) -- (mod44)
+                    foes.defer("ctl" .. id, id, e, function() if foes.owner[id] == false then ctl_request(ctl, what) end end) -- (mod44, mod55)
                 end
                 -- (mod39) not put away (no spawn control): kept a hidden copy, not given its AI back - that
                 -- made a second zombie here, hunting us, that the partner never saw
@@ -2866,13 +2936,17 @@ local function enemies_tick(t_now)
     -- what's alive here: ours keep their AI; theirs become puppets (put away if they don't send it)
     for id, e in pairs(foes.index) do
         local considered = foes.test == nil or id == foes.test.dst
-        if considered and e.ctx:call("get_IsSpawn") then
+        if considered and not scene and e.ctx:call("get_IsSpawn") then
             if foes.owner[id] == nil and foes.test == nil then foes.owner[id] = true end
             if foes.owner[id] == true and foes.hidden and foes.hidden[id] and foes.puppets[id] == nil then foes.unhide(id, e) end
+            if t_now >= (e.seen_t or 0) then -- (mod55)
+                e.seen_t = t_now + 1
+                pcall(foes.see_check, id, e, t_now)
+            end
             local st = foes.states[id]
             if foes.owner[id] == false and not e.ctx:call("get_IsDead") and not foes.peer_dead[id]
                 and not (st and st.flags & F_DEAD ~= 0) and not (st and st.far) then -- (far: put away above)
-                local boss = foes.bosses[e.kind] == true
+                local boss = foes.big(e.kind)
                 -- (mod41) not with the owner's stream stale (the states loop lets it go: made and let go
                 -- again every frame otherwise, for an enemy without a spawn control)
                 if foes.puppets[id] == nil and not (st and t_now - st.last > 2.5) then
@@ -2881,9 +2955,16 @@ local function enemies_tick(t_now)
                 local orphan_limit = boss and 8.0 or 3.0
                 if st == nil or t_now - st.last > orphan_limit then
                     e.orphan_since = e.orphan_since or t_now
-                    if t_now - e.orphan_since > orphan_limit then
+                    if boss and foes.arbiter and t_now - e.orphan_since > 3 then -- (mod55) see above
+                        e.orphan_since = nil
+                        foes.assigned[id] = "HOST"
+                        foes.next_full_owners = 0
+                        set_owner(id, true)
+                        foes.unhide(id, e)
+                        ext.dbg("enemy %s %s: up here and nobody sends it, the host runs it", id:sub(1, 8), tostring(e.kind))
+                    elseif not boss and t_now - e.orphan_since > orphan_limit then
                         local ctl = spawn_control(e)
-                        if ctl then foes.defer("ctl" .. id, id, e, function() ctl_request(ctl, "requestSuspend") end) end -- (mod44)
+                        if ctl then foes.defer("ctl" .. id, id, e, function() if foes.owner[id] == false then ctl_request(ctl, "requestSuspend") end end) end -- (mod44, mod55)
                         local pup_o = foes.puppets[id]
                         if ctl == nil and pup_o then pcall(pup_o.go.call, pup_o.go, "set_DrawSelf", false) end -- (mod39)
                         release_puppet(id, false)
@@ -2901,15 +2982,24 @@ local function enemies_tick(t_now)
       -- and the new one is made a copy again
       if foes.index[id] ~= pup.e then
         release_puppet(id, false)
+      elseif scene then -- (mod55) let go whole, AI and all, as in a game alone; a copy again after the scene
+        release_puppet(id, true)
       else
         count = count + 1
         local st = foes.states[id]
-        local boss = foes.bosses[pup.kind] == true
+        local boss = foes.big(pup.kind)
         local has = st ~= nil and #st.snaps > 0 and t_now - st.last < (boss and 2.5 or 1.2)
         local go = pup.go
         -- (modified build) a copy the game put to sleep (its area off here) stays asleep: forced awake and
         -- warped, it updated in an area this game hadn't loaded (both games crashed)
-        if not go:call("get_UpdateSelf") then
+        if not has and not boss then
+            -- (mod55) hidden for want of a stream: asleep too. Awake, its body went on hitting and grabbing: the
+            -- invisible zombies that put a player down.
+            if go:call("get_UpdateSelf") then
+                pcall(go.call, go, "set_UpdateSelf", false)
+                pup.slept = true
+            end
+        elseif not go:call("get_UpdateSelf") then
             -- (mod24) near us (our area is loaded there): woken again. Left asleep it stayed invisible
             -- for good while the partner fought it (the copy was never released: their stream goes on).
             if not (st and st.far) then -- (mod28: as the original, kept awake; far ones are put away)
@@ -2918,7 +3008,8 @@ local function enemies_tick(t_now)
                 has = false
             end
         end
-        if go:call("get_DrawSelf") ~= has then go:call("set_DrawSelf", has) end
+        local show = has or boss -- (mod55) a boss stands still for a gap in the stream, it doesn't vanish
+        if go:call("get_DrawSelf") ~= show then go:call("set_DrawSelf", show) end
         if has and cm then
             local rt_p = peer_render_time(t_now, st.owner_id)
             local a, b, f = sample(st.snaps, rt_p or st.snaps[#st.snaps].t)
@@ -2967,9 +3058,10 @@ end
 
 -- After animation: the owner's skeleton over the puppet's own (stepped at the owner's send rate).
 local function puppets_pose(t_now)
+    if foes.scene_hold() then return end -- (mod55)
     for id, pup in pairs(foes.puppets) do
         local st = foes.states[id]
-        local grace = foes.bosses[pup.kind] and 2.5 or 1.2
+        local grace = foes.big(pup.kind) and 2.5 or 1.2
         if st and #st.snaps > 0 and t_now - st.last < grace then
             local rt = peer_render_time(t_now, st.owner_id)
             local a, b, f = sample(st.snaps, rt or st.snaps[#st.snaps].t)
@@ -3878,7 +3970,7 @@ end
 local function npc_arbitrate(t_now)
     if t_now < npc.next_arbitrate then return end
     npc.next_arbitrate = t_now + 0.5
-    if in_cutscene() then return end
+    if in_cutscene() or foes.scene_hold() then return end
     local ok_my, my = pcall(function() return me.go:call("get_Transform"):call("get_Position") end)
     if not ok_my or my == nil then return end
     local me_down = me.down == true or me.dead == true
@@ -3962,7 +4054,7 @@ npc.tick = function(t_now)
         npc.states = {}
     end
     refresh(t_now)
-    local cut = in_cutscene()
+    local cut = in_cutscene() or foes.scene_hold() -- (mod55) also one about to begin: Emily is in it
     local cm = character_manager()
     local count = 0
     for id, e in pairs(npc.index) do
@@ -5313,7 +5405,7 @@ in_cutscene = function()
         local m = sdk.get_managed_singleton(T_MEDIATOR)
         local ok, v = pcall(function() return m and m:call("get_IsPlayingCutScene") end)
         cutscene_cache.v = ok and v == true
-        if cutscene_cache.v then ext.cut_last = t end
+        if cutscene_cache.v then ext.cut_last, ext.cut_played = t, t end
     end
     return cutscene_cache.v
 end
@@ -5355,7 +5447,17 @@ steps.load = function()
 end
 steps.reset = function()
     steps.q, steps.cur, steps.at, steps.trace, steps.healed, steps.seen = {}, {}, {}, {}, {}, nil
-    steps.last_t, steps.cur_t = now(), 0
+    steps.last_t, steps.cur_t, steps.passed = now(), 0, {}
+end
+-- (mod55) Our game takes, later, a step the partner's had taken and that was applied here: the flow had gone on,
+-- and it went back (2000 -> 1550, a frame after each step applied), was pushed on again, and so round and round,
+-- scenes and boss with it (Chap3_05, 2026-12-22). Such a step is swallowed, once each: later on, the same value
+-- is a real change (a puzzle turned back). Returns where the flow stays, or nil.
+steps.late = function(hash, value)
+    local p, cur = steps.passed and steps.passed[hash], steps.cur[hash]
+    if p == nil or not p[value] then return nil end
+    p[value] = nil
+    return cur and cur > value and cur or nil
 end
 steps.edge = function(hash, value)
     local f = (steps.load()[me.chapter] or {})[tostring(hash)]
@@ -5391,11 +5493,17 @@ steps.note = function(hash, value, natural)
             steps.dirty = true
         elseif value == old.to and at then
             -- seen again: only what was there both times counts
+            old.req = old.req or {} -- (mod55) (an empty one isn't kept in the file)
             for k, v in pairs(old.req) do
                 local w = req[k] or steps.cur[tonumber(k)] or 0
                 if w < v then old.req[k] = w > 0 and w or nil steps.dirty = true end
             end
         end
+    end
+    if not natural then
+        steps.passed = steps.passed or {}
+        steps.passed[hash] = steps.passed[hash] or {}
+        if a and value < a then steps.passed[hash] = {} else steps.passed[hash][value] = true end
     end
     steps.cur[hash], steps.at[hash] = value, { t = t, natural = natural }
     steps.trace[#steps.trace + 1] = { t = t, h = hash, v = value }
@@ -5559,6 +5667,14 @@ sdk.hook(M_SET_PROGRESS, function(args)
     local hash = sdk.to_int64(args[3]) & 0xFFFFFFFF
     local value = int32(sdk.to_int64(args[4]))
     local ex = story.expect[hash]
+    if me.go and me.chapter ~= "" and cfg.story_sync and not (ex and ex.v == value) then -- (mod55)
+        local okl, stay = pcall(steps.late, hash, value)
+        if okl and stay then
+            args[4] = sdk.to_ptr(stay)
+            ext.dbg("story: flow %d stays at %d (our game's late %d, the partner had done it)", hash, stay, value)
+            return
+        end
+    end
     if me.go and me.chapter ~= "" then
         pcall(steps.note, hash, value, not (ex and ex.v == value and now() - ex.t < 5))
     end
@@ -6536,7 +6652,9 @@ if M_PLAY then
             -- began and only the partner saw it. Only a start after the copy has ended is a repeat.
             local m = mediator()
             local playing_it = m and current_event(m) == id
-            if playing_it or t - copied < 120 then return end
+            -- (mod55) nor one within 2 minutes, unless the copy has played to its end here
+            local done = cut.copy_done and (cut.copy_done[id] or -1) >= copied
+            if playing_it or (t - copied < 120 and not done) then return end
             cut.dup_skip = { id = id, till = t + 10 }
             return
         end
@@ -6622,15 +6740,43 @@ cut.watch_stuck = function(t)
     local id = m and me.go and m:call("get_IsPlayingCutScene") and current_event(m) or nil
     -- (mod51) asked for and never seen playing: written down (351910, 2026-12-22)
     local ask = cut.asked
-    if ask and id == ask.id then
+    local begun = ask and id == ask.id
+    if ask and id and not begun then -- (mod55) one that never began may stand before it in the list
+        pcall(function()
+            local list = m:get_field("_ActiveEvents")
+            for i = 0, list:call("get_Count") - 1 do
+                local e = list:call("get_Item", i)
+                if e:get_field("<TimelineEventId>k__BackingField") == ask.id then begun = true end
+            end
+        end)
+    end
+    if begun then
         cut.asked = nil
-    elseif ask and t - ask.t > 10 then
-        cut.asked = nil
+    elseif ask and t - ask.t > 10 and not ask.told then
+        ask.told = true
         ext.dbg("scene %d was asked for 10 s ago and isn't playing", ask.id)
         if cfg.debug_log and ext.stuck_report then ext.stuck_report(string.format("scene %d never began to play", ask.id)) end
+        -- (mod55) loaded and waiting (351800 / 351910: play state 5, wanted 8) with our player still held by
+        -- somebody from before: that one lets go, the scene may go on
+        if ext.release_holder then pcall(ext.release_holder) end
+    elseif ask and t - ask.t > 20 then
+        -- (mod55) it won't: the screen and the controls back, next to the partner, whose game has the scene and
+        -- goes on; the story follows from their steps
+        cut.asked, cut.own = nil, false
+        ext.dbg("scene %d given up", ask.id)
+        -- (only when it left us held or in the dark: a small event that isn't a cutscene never shows as playing)
+        local fm = sdk.get_managed_singleton("app.FadeManager")
+        local okf, dark = pcall(function() return fm:call("isFadeOut", 4) end)
+        if ext.scene_rescue and ((okf and dark == true) or ext.player_busy()) then pcall(ext.scene_rescue) end
     end
     if id == nil or cut.run_id ~= id then
-        if cut.run_id then ext.dbg("scene %d ended here after %.0f s", cut.run_id, t - cut.run_t) end
+        if cut.run_id then
+            ext.dbg("scene %d ended here after %.0f s", cut.run_id, t - cut.run_t)
+            if cut.copied and cut.copied[cut.run_id] then
+                cut.copy_done = cut.copy_done or {}
+                cut.copy_done[cut.run_id] = t
+            end
+        end
         cut.run_id, cut.run_t, cut.run_try, cut.forced = id, t, 0, nil
         return
     end
@@ -6667,6 +6813,11 @@ ext.cut_gui = function()
     local t = now()
     pcall(cut.watch_stuck, t)
     local mr = cut.mirror
+    -- (mod55) the partner's steps that lead to this scene are still being taken here one by one: our own story
+    -- starts it then. The copy came first, and our story asked for the same scene again on a black screen.
+    if mr and t >= mr.at and not mr.gathered and t - mr.sent < 12 and story.steps and (next(story.steps.q) or #story.wait > 0) then
+        mr.at = t + 1
+    end
     -- (mod23) far from the partner (30 m): we're brought next to them first, then it plays here too (the
     -- scene's area is loaded there). Before, it didn't play here at all and the story went on without
     -- us. Not while down, dead or in a scene of our own; "Cutscenes: come to my partner" in the menu.
@@ -8817,6 +8968,7 @@ local function unlock_stuck_player()
         pcall(lf.call, lf, "set_IsLevelFlowInteractLock", false)
         pcall(lf.call, lf, "set_IsLevelFlowPauseLock", false)
     end
+    if ext.release_holder then pcall(ext.release_holder) end -- (mod55)
     local up = me.go and me.go:call("getComponent(System.Type)", T_PLAYER_UPDATER)
     if up then
         pcall(up.call, up, "setInputControl")
@@ -8829,6 +8981,31 @@ local function unlock_stuck_player()
             if okt and tgt then pcall(ou.call, ou, "clearOccupyTarget", tgt) end
         end
     end
+end
+
+-- (mod55) The lock on our player belongs to whoever took it (_LockUser): letting go of our own targets did
+-- nothing. Its holder's unit lets go of its targets. Returns who it was, for the log.
+ext.lock_holder = function()
+    local up = me.go and me.go:call("getComponent(System.Type)", T_PLAYER_UPDATER)
+    local unit = up and up:call("get_OccupyBlackboardUnitCore"):call("get_Unit")
+    local info = unit and unit:call("get_OccupyInfo")
+    if info == nil or info:get_field("<IsLocked>k__BackingField") ~= true then return nil end
+    local id = info:get_field("_LockUser"):call("ToString")
+    local e, what = foes.index[id], "enemy"
+    if e == nil and ext.npc then e, what = ext.npc.index[id], "npc" end
+    if e == nil and me.pc and me.pc:call("get_ID"):call("ToString") == id then e, what = { ctx = me.pc, kind = me.kind }, "our player" end
+    return { id = id, e = e, what = e and what or "something else", purpose = info:get_field("_LockPurpose") }
+end
+ext.release_holder = function()
+    local ok, h = pcall(ext.lock_holder)
+    if not ok or h == nil then return false end
+    ext.dbg("our player is held by %s %s %s (purpose %s)", h.what, tostring(h.id), tostring(h.e and h.e.kind), tostring(h.purpose))
+    if h.e == nil then return false end
+    local okr, err = pcall(function()
+        h.e.ctx:call("get_CharacterUpdaterBase"):call("get_OccupyBlackboardUnitCore"):call("get_Unit"):call("requestUnlockAllTargets")
+    end)
+    ext.dbg("asked it to let go: %s", okr and "ok" or tostring(err))
+    return okr
 end
 
 ext.fade_arm = function() fresh.fade_until = now() + 120 end
@@ -8857,7 +9034,7 @@ end
 ext.scene_chain = function()
     local c = ext.cut
     if c == nil or not c.own or me.go == nil then return nil end
-    local left = 45 - (now() - math.max(c.started_t or -100, ext.cut_last or -100))
+    local left = 45 - (now() - math.max(c.started_t or -100, ext.cut_played or -100))
     if left <= 0 then return nil end
     if now() - (c.started_t or -100) < 10 or ext.player_busy() then return left end
     local f = sdk.get_managed_singleton("app.FadeManager")
@@ -8937,6 +9114,34 @@ ext.stuck_report = function(why)
         out[#out + 1] = string.format("== %s: %s", title, ok and okn and tostring(n) or "unreadable")
         for i = 0, math.min(ok and okn and n or 0, 4) - 1 do
             add(title .. " " .. i, function() return l:call("get_Item", i) end)
+        end
+    end
+    pcall(function() -- (mod55)
+        local h = ext.lock_holder()
+        out[#out + 1] = "== held by: " .. (h and string.format("%s %s %s", h.what, tostring(h.id), tostring(h.e and h.e.kind)) or "nobody")
+    end)
+    if not stuck.types_done then
+        stuck.types_done = true
+        for _, tn in ipairs({ "app.TimelineEventProcess", "app.TimelineEventMediator", "app.CharacterOccupyBlackboardUnit" }) do
+            pcall(function()
+                local td = sdk.find_type_definition(tn)
+                out[#out + 1] = "== calls of " .. tn
+                for _, m in ipairs(td:get_methods()) do
+                    local ps = {}
+                    for _, pt in ipairs(m:get_param_types()) do ps[#ps + 1] = pt:get_full_name() end
+                    out[#out + 1] = "    " .. m:get_name() .. "(" .. table.concat(ps, ", ") .. ")"
+                end
+            end)
+        end
+        for _, x in ipairs({ { "app.TimelineEventProcess", "_CurrentPlayState" }, { "app.OccupyInfo", "_LockPurpose" } }) do
+            pcall(function()
+                local et = sdk.find_type_definition(x[1]):get_field(x[2]):get_type()
+                local names = {}
+                for _, fd in ipairs(et:get_fields()) do
+                    if fd:is_static() then names[#names + 1] = fd:get_name() .. "=" .. tostring(fd:get_data(nil)) end
+                end
+                out[#out + 1] = "== " .. et:get_full_name() .. ": " .. table.concat(names, " ")
+            end)
         end
     end
     add_list("occupy handles", function() return unit:call("get_OccupyRequestHandles") end)
@@ -9086,6 +9291,22 @@ end
 black.lift = function(f)
     pcall(f.call, f, "clearAllFade", 0.3, "re9coop")
     for i = 0, 8 do pcall(f.call, f, "requestFadeIn", i, 0.3, nil, nil) end
+end
+ext.scene_rescue = function() -- (mod55) see cut.watch_stuck
+    local f = sdk.get_managed_singleton("app.FadeManager")
+    if f then black.lift(f) end
+    unlock_stuck_player()
+    ext.fade_arm()
+    say("a cutscene didn't start here: screen and controls back, the story goes on with your partner's")
+    local best
+    for id, p in pairs(peers) do
+        local sn = p.snaps and p.snaps[#p.snaps]
+        if id ~= LOOPBACK_ID and sn and p.chapter == me.chapter and now() - (p.last or 0) < 2 and (sn.flags or 0) & 512 == 0 then best = sn end
+    end
+    if best and me.go and (best.pos - me.go:call("get_Transform"):call("get_Position")):length() > 10 then
+        ext.warp_to(best.pos + best.rot * Vector3f.new(0, 0, -1.0), best.rot)
+        say("brought you to your partner")
+    end
 end
 ext.black_fix = function() -- the menu's button
     local f = sdk.get_managed_singleton("app.FadeManager")

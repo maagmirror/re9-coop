@@ -123,7 +123,11 @@
 > - **Manda la historia del host / The host's story counts (mod52):** el host ya no toma solo la historia atrasada o adelantada del invitado, solo lo que el invitado hace en el momento (y el botón del menú, a mano). Cuando el host carga una partida (desde el menú o jugando), el invitado vuelve a entrar solo a ese mundo; mientras tanto no se acepta nada de su mundo viejo, y si ya entró al nuevo no se lo saca otra vez.
 > - **Misión que no avanza / Mission not moving on (mod53):** cada paso de historia que hace el invitado se repite a los 4 y 15 s por si se perdió, y el host vuelve a tomar los que hizo el invitado en este mismo mundo y no llegaron (los del mundo viejo, no). El autoguardado de seguridad queda apagado: podía guardar a mitad de un paso de la misión.
 > - **Pasos de historia de a uno / Story steps one at a time (mod54):** los pasos del compañero se aplicaban todos juntos y el juego solo hacía el último; lo que hacían los intermedios (puzzles, escenas, avanzar la misión) no pasaba. Ahora van en orden. Cada 5 s el host dice dónde está su historia y el invitado se pone al día. El mod recuerda cómo avanzó cada paso (`re9coop_story_paths.json`): si la misión queda quieta 20 s teniendo todo lo necesario, la hace seguir. Botón **Mission stuck: move it on one step**.
-> - **Versión:** `0.17.2-mod54`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Jefes invisibles / Invisible bosses (mod55):** `cp_B805` se trata como jefe: lo maneja un solo juego durante toda la pelea, no se esconde ni se guarda por un corte, y si el otro juego no lo tiene lo toma el host. Durante una cinemática el mod no mueve, esconde ni pasa enemigos.
+> - **La misión iba y volvía / Mission going back and forth (mod55):** si tu juego hace tarde un paso que el compañero ya había hecho, la misión ya no retrocede.
+> - **Pantalla negra antes del jefe / Black screen before the boss (mod55):** desde que la historia pide una escena, el mod suelta del todo a enemigos y NPC. Si a los 10 s no arrancó, suelta a quien tiene agarrado a tu jugador; a los 20 s devuelve pantalla y controles y te lleva con tu compañero.
+> - **Enemigos que no se ven y pegan / Unseen enemies that hit (mod55):** una copia escondida queda dormida y no puede pegar ni agarrar.
+> - **Versión:** `0.17.2-mod55`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
