@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod53" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod54" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -442,7 +442,7 @@ local MSG_STORY = 21
 local MSG = { BOX = 22, SAVE = 23, GIMMICK_TRIGGER = 24, REVIVE = 25, RESCUE = 26, RECIPES = 27,
     CUTSCENE = 28, LOADED = 29, STORY_FWD = 30, DROP = 31, DROP_TAKEN = 32, PLAY_REQ = 33, PLAY = 34, KIT = 35, WORLD = 36, CHECK_REQ = 37, CHECK = 38,
     BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46,
-    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49 }
+    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49, FLOWS = 50 }
 local FLAG_CUTSCENE = 64
 local FLAG_DOWN, FLAG_GRABBED = 128, 256
 -- 512 (written as a number where used: the main chunk is at its 200 locals): off the ground, falling or
@@ -1478,6 +1478,8 @@ local function on_ctrl(from, data)
         ext.later(function() world_ctrl(from, kind, data) end)
     elseif (kind == MSG_GIMMICK or kind == MSG_GIMMICK_FLAGS or kind == MSG.GIMMICK_TRIGGER) and gimmick_ctrl then
         gimmick_ctrl(from, kind, data)
+    elseif kind == MSG.FLOWS and ext.flows_ctrl then
+        ext.later(function() ext.flows_ctrl(from, data) end)
     elseif (kind == MSG_STORY or kind == MSG.STORY_FWD) and story_ctrl then
         ext.later(function() story_ctrl(from, kind, data) end)
     elseif kind == MSG.BOX and ext.box_ctrl then
@@ -5334,15 +5336,233 @@ progress_list = function()
     return out
 end
 
+-- (mod54) The partner's steps one at a time. They were all asked for in the same frame, and the game keeps
+-- only the last request per flow: 100, 200, 300 became 300, and what the skipped steps do (start another flow,
+-- a scene, move the mission on) never ran here. Chap3_05, 2026-12-22: flow 2327839507 went 300 -> 500, its
+-- 400 moves the mission's flow on from 1000, and the mission stood still for good.
+-- q: flow hash -> { list = values to come, asked, t }. After each step our own game gets time to go on by
+-- itself (1 s for the host, whose game runs the story; 0.15 s for a guest); a step it has passed is dropped.
+-- paths: chapter -> flow -> step -> { to, auto, req }: how our game went on by itself, kept in a file. It fills
+-- in steps missing from a jump, and moves a flow on that stands still although all it had last time is there.
+local steps = { q = {}, cur = {}, at = {}, trace = {}, healed = {}, last_t = 0, cur_t = 0, FILE = "re9coop_story_paths.json" }
+story.steps = steps
+steps.load = function()
+    if steps.paths == nil then
+        local ok, d = pcall(function() return json.load_string(fs.read(steps.FILE)) end)
+        steps.paths = ok and type(d) == "table" and d or {}
+    end
+    return steps.paths
+end
+steps.reset = function()
+    steps.q, steps.cur, steps.at, steps.trace, steps.healed, steps.seen = {}, {}, {}, {}, {}, nil
+    steps.last_t, steps.cur_t = now(), 0
+end
+steps.edge = function(hash, value)
+    local f = (steps.load()[me.chapter] or {})[tostring(hash)]
+    return f and f[tostring(value)] or nil
+end
+-- a step is being taken here; natural: by our own game
+steps.note = function(hash, value, natural)
+    local t = now()
+    local a, at = steps.cur[hash], steps.at[hash]
+    if natural and a and a ~= 0 and value > a and not steps.no_learn then
+        -- what else moved since the flow came to `a`; auto: it went on at once after something else did
+        local req, auto
+        if at then
+            req, auto = {}, at.natural and t - at.t < 0.1
+            for i = #steps.trace, 1, -1 do
+                local e = steps.trace[i]
+                if e.t < at.t then break end
+                if e.h ~= hash then
+                    local k = tostring(e.h)
+                    if req[k] == nil then req[k] = e.v end
+                    if t - e.t < 0.1 then auto = true end
+                end
+            end
+        end
+        local all = steps.load()
+        local ch = all[me.chapter] or {}
+        all[me.chapter] = ch
+        local f = ch[tostring(hash)] or {}
+        ch[tostring(hash)] = f
+        local old = f[tostring(a)]
+        if old == nil or value < old.to then
+            f[tostring(a)] = { to = value, auto = auto == true, req = req or {} }
+            steps.dirty = true
+        elseif value == old.to and at then
+            -- seen again: only what was there both times counts
+            for k, v in pairs(old.req) do
+                local w = req[k] or steps.cur[tonumber(k)] or 0
+                if w < v then old.req[k] = w > 0 and w or nil steps.dirty = true end
+            end
+        end
+    end
+    steps.cur[hash], steps.at[hash] = value, { t = t, natural = natural }
+    steps.trace[#steps.trace + 1] = { t = t, h = hash, v = value }
+    if #steps.trace > 3000 then table.move(steps.trace, 1001, #steps.trace + 1000, 1) end
+    steps.last_t = t
+end
+steps.push = function(hash, value, back)
+    value = math.tointeger(value) or value -- (from the file it may come as 100.0)
+    local e = steps.q[hash]
+    if back or e == nil then
+        e = { list = {}, t = -100 }
+        steps.q[hash] = e
+    end
+    e.back = back or nil
+    local last = e.list[#e.list]
+    if last and value <= last then
+        if value == last then return end
+        for i, v in ipairs(e.list) do
+            if value == v then return end
+            if value < v then table.insert(e.list, i, value) return end
+        end
+    end
+    e.list[#e.list + 1] = value
+end
+-- in the game's GUI update
+steps.pump = function(lf)
+    local st = session.status
+    local gap = st and st.is_host and 1.0 or 0.15
+    for hash, e in pairs(steps.q) do
+        local t = now()
+        local ok, cur = pcall(lf.call, lf, "getProgressiveNumber", hash)
+        cur = ok and type(cur) == "number" and cur or 0
+        while e.list[1] and not e.back and e.list[1] <= cur do table.remove(e.list, 1) end
+        if e.back and e.list[1] == cur then table.remove(e.list, 1) e.back = nil end
+        if #e.list == 0 then
+            steps.q[hash] = nil
+        elseif e.asked and cur < e.asked and not e.back and t - e.t < 2 then
+            -- the game hasn't taken it yet
+        elseif t - e.t >= gap then
+            if ext.scene_starting() then return end -- (mod45) the rest after the scene
+            local v = e.list[1]
+            if not e.back and cur ~= 0 then
+                local p = steps.edge(hash, cur)
+                if p and p.to > cur and p.to < v then v = math.tointeger(p.to) or v end
+            end
+            e.asked, e.t, e.n = v, t, v == e.asked and (e.n or 1) + 1 or 1
+            if e.n > 5 then -- the game won't have it
+                steps.q[hash] = nil
+            else
+                story.expect[hash] = { v = v, t = t }
+                pcall(lf.call, lf, "requestChangeProgressiveNumber", hash, v)
+                story.stats.applied = story.stats.applied + 1
+            end
+        end
+    end
+end
+steps.met = function(p)
+    local n = 0
+    for k, v in pairs(p.req or {}) do if (steps.cur[tonumber(k)] or 0) < v then n = n + 1 end end
+    return n == 0, n
+end
+-- the host: nothing has moved for 20 s and a flow stands where, with all that's here now, it went on at once
+-- the last time: it's moved on (each step once)
+steps.heal = function(t)
+    if t - steps.last_t < 20 or t - (me.loaded_at or 0) < 30 or next(steps.q) or #story.wait > 0 then return end
+    for h, f in pairs(steps.load()[me.chapter] or {}) do
+        local hash = tonumber(h)
+        local a = steps.cur[hash]
+        local p = a and a ~= 0 and f[tostring(a)]
+        local key = h .. ":" .. tostring(a)
+        if p and p.auto and not steps.healed[key] and steps.met(p) then
+            steps.healed[key] = true
+            steps.last_t = t - 15 -- the next one 5 s later
+            ext.dbg("story: flow %s stood still at %d with everything there: moved on to %d", h, a, p.to)
+            say("the mission had stopped here: moved it on (%d -> %d)", a, p.to)
+            steps.push(hash, p.to)
+            return
+        end
+    end
+end
+-- the menu's button: the chapter's main flow (the one with the most known steps) goes on one step
+steps.force = function()
+    local best, bn, bp
+    for h, f in pairs(steps.load()[me.chapter] or {}) do
+        local n = 0
+        for _ in pairs(f) do n = n + 1 end
+        local hash = tonumber(h)
+        local p = f[tostring(steps.cur[hash] or 0)]
+        if p and n > (bn or 5) then best, bn, bp = hash, n, p end
+    end
+    if best == nil then say("I don't know the mission's next step here (nobody has played past it with this mod yet)") return end
+    say("mission moved on by hand: %d -> %d", steps.cur[best], bp.to)
+    ext.dbg("story: flow %d moved on by hand %d -> %d", best, steps.cur[best], bp.to)
+    steps.push(best, bp.to)
+end
+-- every 5 s the host says where all its flows are. One where the guest is behind twice in a row is caught up
+-- (a step the guest's own game had set back, or that got lost, left it behind until a check came through).
+steps.tick = function(t)
+    local lf = level_flow()
+    if lf == nil or me.go == nil then return end
+    local st = session.status
+    if t >= steps.cur_t then
+        steps.cur_t = t + 5
+        for h, v in pairs(story.flows()) do steps.cur[h] = v end
+        if st and st.is_host and ext.settled and ext.settled() then
+            for pid, p in pairs(peers) do
+                if pid ~= LOOPBACK_ID and p.chapter == me.chapter and #p.snaps > 0 and not (ext.old_world and ext.old_world(pid)) then
+                    if steps.flat == nil or steps.flat_t ~= t then
+                        local out, n = {}, 0
+                        for h, v in pairs(steps.cur) do
+                            if v ~= 0 and n < 3000 then n = n + 1 out[n] = string.pack("<I4i4", h, v) end
+                        end
+                        steps.flat, steps.flat_t = string.pack("<Bs1I2", MSG.FLOWS, me.chapter, n) .. table.concat(out), t
+                    end
+                    send_ctrl(steps.flat, pid)
+                end
+            end
+        end
+    end
+    if steps.dirty and t >= (steps.save_t or 0) then
+        steps.dirty, steps.save_t = nil, t + 30
+        pcall(fs.write, steps.FILE, json.dump_string(steps.load()))
+    end
+    if (ext.settled and not ext.settled()) or ext.story_hold() or ext.scene_starting() then return end
+    if st and st.is_host and not ext.player_busy() and t >= (steps.heal_t or 0) then
+        steps.heal_t = t + 1
+        steps.heal(t)
+    end
+    if next(steps.q) and not steps.pumping then
+        steps.pumping = true
+        ext.later(function() steps.pumping = nil steps.pump(lf) end)
+    elseif steps.pumping and t - (steps.pump_t or t) > 2 then
+        steps.pumping = nil -- the job was dropped (a load)
+    end
+    steps.pump_t = steps.pumping and (steps.pump_t or t) or nil
+end
+ext.flows_ctrl = function(from, data)
+    local st = session.status
+    if not world_shared() or not cfg.story_sync or not st or st.is_host or from ~= st.owner then return end
+    local _, chapter, n, pos = string.unpack("<Bs1I2", data)
+    if chapter ~= me.chapter then steps.seen = nil return end
+    local mine, seen, behind = story.flows(), steps.seen or {}, {}
+    local calm = (ext.settled == nil or ext.settled()) and not ext.story_hold()
+    for _ = 1, n do
+        local h, v
+        h, v, pos = string.unpack("<I4i4", data, pos)
+        if v > (mine[h] or 0) then
+            behind[h] = v
+            if calm and seen[h] and steps.q[h] == nil then steps.push(h, v) end
+        end
+    end
+    steps.seen = behind
+end
+ext.story_force = function() ext.later(steps.force) end
+
 sdk.hook(M_SET_PROGRESS, function(args)
     -- (mod49) every story step in the log, alone too: what the game did before and after a scene that froze us
     if me.go and now() - (me.loaded_at or 0) > 5 then
         pcall(function() ext.dbg("story step: flow %d -> %d", sdk.to_int64(args[3]) & 0xFFFFFFFF, int32(sdk.to_int64(args[4]))) end)
     end
-    if not world_shared() or not cfg.story_sync then return end
     local hash = sdk.to_int64(args[3]) & 0xFFFFFFFF
     local value = int32(sdk.to_int64(args[4]))
     local ex = story.expect[hash]
+    if me.go and me.chapter ~= "" then
+        pcall(steps.note, hash, value, not (ex and ex.v == value and now() - ex.t < 5))
+    end
+    if not world_shared() or not cfg.story_sync then return end
     if ex then story.expect[hash] = nil end
     if ex and ex.v == value and now() - ex.t < 5 then return end -- (mod53) 5 s: an old mark hid our own step
     story.own_at[hash], story.own_val[hash] = now(), value
@@ -5383,9 +5603,7 @@ local function apply_story(data, from)
         say("story: kept your step %d on a flow (the host's %d crossed it)", cur, value)
         return
     end
-    story.expect[hash] = { v = value, t = now() }
-    pcall(lf.call, lf, "requestChangeProgressiveNumber", hash, value)
-    story.stats.applied = story.stats.applied + 1
+    steps.push(hash, value, ok and type(cur) == "number" and cur > value) -- (mod54) one at a time
 end
 
 -- The game scene we're in: several scenes share a chapter folder (Chap3_03, Chap3_324 and Chap3_04
@@ -5593,11 +5811,13 @@ story_reset = function()
     if not me.redetect_same then
         out, wait = {}, {}
         story.redo, story.own_at, story.own_val = {}, {}, {}
+        story.steps.reset()
     end
     story.expect, story.out, story.full_done_for, story.full_synced, story.wait, story.again, story.agains = {}, out, nil, {}, wait, nil, {}
 end
 
 story_late = function(t_now)
+    if cfg.story_sync then story.steps.tick(t_now) end -- (mod54) also alone: a mission left standing goes on
     if not world_shared() and not _G.re9coop_test_host then return end
     local st_net = session.status
     -- the lobby owner sends every flow that has moved, once per partner per chapter
@@ -13056,6 +13276,7 @@ re.on_draw_ui(function()
         end
         imgui.same_line()
         if imgui.button("Check sync with partner") and ext.check then say("sync check: %s", ext.check.request("by hand")) end
+        if ext.story_force and imgui.button("Mission stuck: move it on one step (host)") and not ext.chain_says_wait() then ext.story_force() end -- (mod54)
         if imgui.button("Take my partner's story progress (stuck: a scene didn't play here)") and ext.check then
             -- (mod17) the partner must be in the game, not still loading
             say("story: %s", ext.check.request("take"))
