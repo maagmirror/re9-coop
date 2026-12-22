@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod50" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod53" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -48,7 +48,9 @@ local cfg = {
     follow_host = true,       -- the guest goes to the host's chapter
     fresh_join = true,        -- the guest joins from the main menu into a co-op playthrough (own saves untouched)
     box_sync = true,          -- one item box for both players
-    host_autosave = true,     -- (mod48) the host's game autosaves every 10 minutes in co-op, in a calm moment
+    -- (mod48) the host's game autosaves every 10 minutes in co-op. (mod53) Off unless ticked: the game saves at
+    -- its own checkpoints, this one between two story steps, over the game's Auto slot (Chap3_05, 2026-12-22).
+    host_autosave2 = false,
     save_with_host = true,    -- the guest's game autosaves whenever the host's game saves
     revive = true,            -- a lethal hit downs you while your partner is with you; they get you up
     pickups_for_both = true,
@@ -1464,7 +1466,13 @@ local function on_ctrl(from, data)
     elseif kind == MSG_BYE then
         ext.last_bye = { id = from, t = now() } -- (mod43)
         drop_peer(from)
-    elseif (kind >= MSG_ENEMY and kind <= MSG_ENEMY_PRESENCE or kind == MSG.ENEMIES_DEAD) and enemy_ctrl then
+    elseif kind >= MSG_ENEMY and kind <= MSG_ENEMY_PRESENCE and enemy_ctrl then
+        enemy_ctrl(from, kind, data)
+    elseif ext.old_world and (kind == MSG_DOOR or kind == MSG_ITEM_TAKEN or kind == MSG.DOOR_ANGLE or kind == MSG.GIM_JOINT
+        or kind == MSG_GIMMICK or kind == MSG_GIMMICK_FLAGS or kind == MSG.GIMMICK_TRIGGER or kind == MSG.CUT_PLAY
+        or kind == MSG.BOX or kind == MSG.ENEMIES_DEAD) and ext.old_world(from) then
+        return -- (mod52) from the world before the save we've just loaded
+    elseif kind == MSG.ENEMIES_DEAD and enemy_ctrl then
         enemy_ctrl(from, kind, data)
     elseif (kind == MSG_DOOR or kind == MSG_ITEM_TAKEN or kind == MSG.DOOR_ANGLE or kind == MSG.GIM_JOINT) and world_ctrl then
         ext.later(function() world_ctrl(from, kind, data) end)
@@ -5281,6 +5289,7 @@ local T_MEDIATOR = "app.TimelineEventMediator"
 
 story = {
     expect = {},          -- flow hash -> value we asked for (its echo isn't sent back)
+    redo = {}, redo_t = 0, -- (mod53) flow hash -> our step to say again
     own_at = {}, own_val = {}, -- flow hash -> when our own game last stepped it, and to what
     out = {},
     wait = {},            -- the partner's steps that came while our game was still setting up
@@ -5333,11 +5342,14 @@ sdk.hook(M_SET_PROGRESS, function(args)
     if not world_shared() or not cfg.story_sync then return end
     local hash = sdk.to_int64(args[3]) & 0xFFFFFFFF
     local value = int32(sdk.to_int64(args[4]))
-    if story.expect[hash] == value then
-        story.expect[hash] = nil
-        return
-    end
+    local ex = story.expect[hash]
+    if ex then story.expect[hash] = nil end
+    if ex and ex.v == value and now() - ex.t < 5 then return end -- (mod53) 5 s: an old mark hid our own step
     story.own_at[hash], story.own_val[hash] = now(), value
+    -- (mod53) a guest says each step of its own again after 4 and 15 s (a repeat changes nothing): one that got
+    -- lost left the host's mission waiting up to 100 s, or for good
+    local st_o = session.status
+    if st_o and not st_o.is_host then story.redo[hash] = { v = value, t = now() + 4, n = 1 } end
     if #story.out < 128 then
         story.out[#story.out + 1] = string.pack("<Bs1I4i4", MSG_STORY, me.chapter, hash, value)
     end
@@ -5371,7 +5383,7 @@ local function apply_story(data, from)
         say("story: kept your step %d on a flow (the host's %d crossed it)", cur, value)
         return
     end
-    story.expect[hash] = value
+    story.expect[hash] = { v = value, t = now() }
     pcall(lf.call, lf, "requestChangeProgressiveNumber", hash, value)
     story.stats.applied = story.stats.applied + 1
 end
@@ -5533,6 +5545,16 @@ end
 story_ctrl = function(from, kind, data)
     if not world_shared() or not cfg.story_sync then return end
     if kind ~= MSG_STORY and kind ~= MSG.STORY_FWD then return end
+    -- (mod52) The host's story counts. A guest's catch-up is never taken by the host (after the host loaded a
+    -- save, 44 steps of the stuck story came back from the guest, 2026-12-22), only what the guest does as it
+    -- happens. ext.story_manual: the menu's "Take my partner's story progress". ext.story_own (mod53): a step
+    -- the guest's own game made in this very world and that got lost on the way (story_repair).
+    local st_h = session.status
+    if st_h and st_h.is_host and from ~= LOOPBACK_ID and not ext.story_manual and not ext.story_own
+        and (kind == MSG.STORY_FWD or (ext.old_world and ext.old_world(from))) then
+        story.stats.refused = (story.stats.refused or 0) + 1
+        return
+    end
     -- (mod15) also held while our player is in an interaction or a scene of its own (putting an item in,
     -- a puzzle, a cutscene): a partner's step written into the flow that runs it moved the flow on under
     -- the event, which never ended, and our player stood frozen. Applied once it's over (2 minutes at most).
@@ -5553,6 +5575,8 @@ ext.story_hold = function()
     -- (mod24) only an interaction we began ourselves (an item put in, a puzzle) holds the partner's
     -- steps, 30 s at most: a lock the partner's own step started here waits on their next step, and
     -- holding that one froze us (a deadlock until the cap)
+    -- (mod51) nor between two scenes of our own story (the first 25 s, should it wait for a partner's step)
+    if ext.scene_chain and (ext.scene_chain() or 0) > 20 then return true end
     local busy = ext.player_busy and ext.player_busy() and now() - (ext.own_interact_t or -100) < 60
     if not busy then
         story.busy_since = nil
@@ -5563,7 +5587,14 @@ ext.story_hold = function()
 end
 
 story_reset = function()
-    story.expect, story.out, story.full_done_for, story.full_synced, story.wait, story.again, story.agains = {}, {}, nil, {}, {}, nil, {}
+    -- (mod53) our player only read again (a view switch): the same world, so the steps that wait to go out or
+    -- to be applied stay. A real load: our steps were the old world's.
+    local out, wait = story.out, story.wait
+    if not me.redetect_same then
+        out, wait = {}, {}
+        story.redo, story.own_at, story.own_val = {}, {}, {}
+    end
+    story.expect, story.out, story.full_done_for, story.full_synced, story.wait, story.again, story.agains = {}, out, nil, {}, wait, nil, {}
 end
 
 story_late = function(t_now)
@@ -5627,6 +5658,21 @@ story_late = function(t_now)
             end
         end)
         say("caught up with %d story steps from your partner", #wait)
+    end
+    if t_now >= story.redo_t and next(story.redo) then
+        story.redo_t = t_now + 1
+        local flows
+        for hash, o in pairs(story.redo) do
+            if t_now >= o.t then
+                flows = flows or progress_list()
+                if flows[hash] ~= o.v or o.n > 2 then
+                    story.redo[hash] = nil -- it has moved on since, or said enough
+                else
+                    story.out[#story.out + 1] = string.pack("<Bs1I4i4", MSG_STORY, me.chapter, hash, o.v)
+                    o.n, o.t = o.n + 1, t_now + 11
+                end
+            end
+        end
     end
     if #story.out > 0 then
         local out = story.out
@@ -6257,6 +6303,7 @@ if M_PLAY then
         cut.played[id] = t
         -- (mod45) for the story's wait and the black screen watch
         cut.started_t, cut.jump = t, false
+        cut.own, cut.asked = not cut.mirroring, { id = id, t = t } -- (mod51) see ext.scene_chain
         ext.dbg("scene %d starts here (%s)", id, cut.mirroring and "a copy, or by hand" or "our own story")
         pcall(function()
             local l = sdk.to_managed_object(args[5]):call("ToString")
@@ -6327,6 +6374,7 @@ ext.cut_play_saved = function(e)
         say("a cutscene was started a moment ago: wait 10 s before playing another")
         return
     end
+    if ext.chain_says_wait() then return end -- (mod51)
     cut.mirroring = true
     local ok, err = pcall(M_PLAY.call, M_PLAY, m, e.id, e.n, e.label, e.b, nil, nil)
     cut.mirroring = false
@@ -6352,6 +6400,15 @@ cut.watch_stuck = function(t)
     end
     local m = mediator()
     local id = m and me.go and m:call("get_IsPlayingCutScene") and current_event(m) or nil
+    -- (mod51) asked for and never seen playing: written down (351910, 2026-12-22)
+    local ask = cut.asked
+    if ask and id == ask.id then
+        cut.asked = nil
+    elseif ask and t - ask.t > 10 then
+        cut.asked = nil
+        ext.dbg("scene %d was asked for 10 s ago and isn't playing", ask.id)
+        if cfg.debug_log and ext.stuck_report then ext.stuck_report(string.format("scene %d never began to play", ask.id)) end
+    end
     if id == nil or cut.run_id ~= id then
         if cut.run_id then ext.dbg("scene %d ended here after %.0f s", cut.run_id, t - cut.run_t) end
         cut.run_id, cut.run_t, cut.run_try, cut.forced = id, t, 0, nil
@@ -6422,7 +6479,7 @@ ext.cut_gui = function()
         local own = locked and t - (ext.own_interact_t or -100) < 60
         local calm = me.go and m1 and not m1:call("get_IsPlayingCutScene") and not me.down and not me.dead
             and not own and (ext.settled == nil or ext.settled())
-        cut.locked_since = locked and not own and (cut.locked_since or t) or nil
+        cut.locked_since = locked and not own and not ext.scene_chain() and (cut.locked_since or t) or nil
         for id, lt in pairs(cut.later) do
             if lt.chapter ~= me.chapter or t - lt.sent > 900 or (cut.played[id] and cut.played[id] > lt.sent) then
                 cut.later[id] = nil
@@ -6529,7 +6586,9 @@ ext.cut_gui = function()
     if cut.fade_check and t > cut.fade_check then
         cut.fade_check = nil
         local m, fm = mediator(), sdk.get_managed_singleton("app.FadeManager")
-        if fm and m and me.go and not m:call("get_IsPlayingCutScene") and fm:call("isFadeOut", 4) then
+        if ext.scene_chain and ext.scene_chain() then
+            cut.fade_check = t + 2 -- (mod51)
+        elseif fm and m and me.go and not m:call("get_IsPlayingCutScene") and fm:call("isFadeOut", 4) then
             pcall(fm.call, fm, "requestFadeIn", 4, 0.5, nil, nil)
         end
     end
@@ -6612,25 +6671,75 @@ ext.send_pickups = function(to)
     return n
 end
 
+-- (mod52) The host loads (a save from the menu or in play, a retry): each guest is told once it's loaded, and
+-- until a guest is in the new world nothing of its old one is taken. A guest that asked for the world after the
+-- load isn't told: it has the new one (told up to a minute late, it was sent back to the menu again).
+local AFTER_DEATH = 3
+sync.old, sync.told = {}, {}
+ext.host_loads = function()
+    local st = session.status
+    if not (st and st.is_host) then return end
+    local t = now()
+    local dead = (ext.life and ext.life.dead) == true
+    if sync.host_load == nil or t - sync.host_load.t > 5 then sync.host_load = { t = t, dead = dead } end
+    sync.told = {}
+    for _, m in ipairs(st.members or {}) do
+        if m.id ~= st.me then sync.old[m.id] = t + (dead and 40 or 90) end
+    end
+    if ext.fresh then ext.fresh.packed, ext.fresh.outs, ext.fresh.sent = nil, {}, {} end -- the world before
+end
+ext.old_world = function(id)
+    local till = sync.old[id]
+    if till == nil then return false end
+    if now() < till then return true end
+    sync.old[id] = nil
+    return false
+end
+-- the host sends `id` its world as it is now
+ext.world_served = function(id) sync.old[id], sync.told[id] = nil, true end
+sync.tell = function(t_now)
+    local hl, st = sync.host_load, session.status
+    if hl == nil or me.go == nil or (me.loaded_at or 0) < hl.t then return end
+    me.announce_load, ext.from_title = nil, nil -- instead of the plain word below
+    if not (st and st.is_host) or t_now - me.loaded_at > 60 then sync.host_load = nil return end
+    if t_now < (hl.next or 0) then return end
+    hl.next = t_now + 1
+    for _, m in ipairs(st.members or {}) do
+        if m.id ~= st.me and not sync.told[m.id] and m.conn_state == 3 then -- 3: connected
+            sync.told[m.id] = true
+            send_ctrl(string.pack("<Bs1B", MSG.LOADED, me.chapter, hl.dead and AFTER_DEATH or FROM_TITLE), m.id)
+        end
+    end
+end
+-- the guest: the host has loaded. True when that's dealt with here.
+sync.host_loaded = function(flag)
+    local fr = ext.fresh
+    if fr == nil or not cfg.fresh_join then return end
+    if fr.phase == "await_world" then
+        fr.parts, fr.world_ready, fr.ask_t = nil, false, 0 -- the one on its way is the old one
+    elseif fr.active and flag == AFTER_DEATH and (me.go == nil or me.dead or now() - (me.loaded_at or -100) < 30) then
+        return -- we died too: the same checkpoint loads here
+    elseif fr.active then
+        sync.rejoin = true -- once our game is up: see sync_late
+    end
+end
+
 ext.loaded_ctrl = function(from, _, data)
+    local st_n = session.status
+    local owner = st_n and not st_n.is_host and from == st_n.owner
+    if owner then
+        local _, _, fl = string.unpack("<Bs1B", data)
+        if fl ~= STAYED then sync.host_loaded(fl) return end -- (mod52) never our world to the host
+    elseif st_n and st_n.is_host and sync.old[from] and sync.host_load and sync.host_load.dead then
+        sync.old[from] = nil -- we both died, and it has loaded
+    end
     if not world_shared() then return end
     local _, chapter, flag = string.unpack("<Bs1B", data)
     if chapter ~= me.chapter or me.go == nil then return end
     if flag == STAYED then
+        if st_n and st_n.is_host then return end -- (mod52)
         sync.partner_stayed = true
         return
-    end
-    -- (mod46) The host loaded a save from the main menu: its world is the one that counts, and ours is from
-    -- before. We sent ours, as after a game over: the host restarted to get out of a stuck story and got
-    -- the stuck one back (180 steps, Chap3_05, 2026-12-22). Now we go back to the menu and join its world.
-    local st_net = session.status
-    if flag == FROM_TITLE and st_net and not st_net.is_host and from == st_net.owner then
-        local okf, fr = pcall(function() return ext.fresh end)
-        if okf and fr and fr.active and cfg.fresh_join and ext.fresh_return_to_title then
-            say("the host loaded a save: joining its world again")
-            ext.fresh_return_to_title()
-            return
-        end
     end
     -- (mod39) the partner loaded: our dead list and who runs what again (its lists were cleared)
     if foes.dead_sent_peers then foes.dead_sent_peers[from] = nil end
@@ -6651,6 +6760,19 @@ end
 
 -- tell the partners once our game has loaded (up to 10 s, until someone is there)
 ext.sync_late = function(t_now)
+    sync.tell(t_now)
+    if sync.rejoin then -- (mod52)
+        me.announce_load = nil
+        local fr = ext.fresh
+        if fr == nil or not fr.active then
+            sync.rejoin = nil
+        elseif me.go and fr.phase ~= "loading_world" and t_now - (me.loaded_at or 0) > 5 then
+            sync.rejoin = nil
+            say("the host loaded a save: joining its world again")
+            ext.fresh_return_to_title()
+        end
+        return
+    end
     if me.announce_load == nil or me.go == nil then return end
     -- (mod46) a minute more after the main menu: the partner's connection may come back later than our load
     if t_now > me.announce_load + (ext.from_title and 50 or 0) then
@@ -8507,6 +8629,28 @@ ext.player_busy = function()
     return busy
 end
 
+-- (mod51) Between two scenes of our own story the screen stays black and the player held while the next one
+-- loads (351800 -> 351910: 17 s). It was taken for a fault: the fade was lifted after 5 s and the controls
+-- forced, the second time 0.3 s after 351910 had been asked for, and it never played (2026-12-22). Seconds left
+-- in which nobody touches the player, the fade or the story: up to 45 s after the last sign of a scene of
+-- ours, while the player is held or the scenes' fade (layer 4) is down. nil: free to act.
+ext.scene_chain = function()
+    local c = ext.cut
+    if c == nil or not c.own or me.go == nil then return nil end
+    local left = 45 - (now() - math.max(c.started_t or -100, ext.cut_last or -100))
+    if left <= 0 then return nil end
+    if now() - (c.started_t or -100) < 10 or ext.player_busy() then return left end
+    local f = sdk.get_managed_singleton("app.FadeManager")
+    local ok, down = pcall(function() return f:call("isFadeOut", 4) end)
+    return ok and down == true and left or nil
+end
+-- the menu's buttons: true (and says so) while the story is between two scenes
+ext.chain_says_wait = function()
+    local left = not in_cutscene() and ext.scene_chain()
+    if left then say("the story is moving on to its next scene: wait (%.0f s at most), then try again", left) end
+    return left and true or false
+end
+
 -- (mod49) What holds our player, written to reframework/data/re9coop_stuck.txt: who occupies it, its fields and
 -- the methods it has, the view mode, a grab, the gimmicks around. Only reads. In Chap3_05 the player stayed
 -- "occupied" after scene 351210 with nobody else in the game (2026-12-22): by what, the log didn't say.
@@ -8563,7 +8707,21 @@ ext.stuck_report = function(why)
     local core, unit
     pcall(function() core = up:call("get_OccupyBlackboardUnitCore") unit = core:call("get_Unit") end)
     add("occupy unit", function() return unit end, true)
-    add("occupied by", function() return unit:call("get_OccupyTarget") end, true)
+    -- (mod51) get_OccupyTarget doesn't exist: these do
+    for _, g in ipairs({ "get_OccupiedPurpose", "get_IsSelfOccupy", "get_IsOccupiedBusy", "get_IsOccypyGrapple", "get_OccupiedByOther", "get_OccupyToOther", "get_OccupyInfo" }) do
+        add(g, function() return unit:call(g) end)
+    end
+    local function add_list(title, fn)
+        local ok, l = pcall(fn)
+        local okn, n = pcall(function() return l:call("get_Count") end)
+        out[#out + 1] = string.format("== %s: %s", title, ok and okn and tostring(n) or "unreadable")
+        for i = 0, math.min(ok and okn and n or 0, 4) - 1 do
+            add(title .. " " .. i, function() return l:call("get_Item", i) end)
+        end
+    end
+    add_list("occupy handles", function() return unit:call("get_OccupyRequestHandles") end)
+    add_list("active events", function() return sdk.get_managed_singleton("app.TimelineEventMediator"):get_field("_ActiveEvents") end)
+    add_list("event work list", function() return sdk.get_managed_singleton("app.TimelineEventMediator"):get_field("_WorkList") end)
     add("occupy core", function() return core end, true)
     add("player updater", function() return up end)
     add("level flow", function() return sdk.get_managed_singleton("app.LevelFlowManager") end)
@@ -8610,7 +8768,8 @@ local function fade_watch(t_now)
         fresh.fade_since, fresh.lock_since = nil, nil
         return
     end
-    if armed and f and f:call("isAnyFadeOut") then
+    local chain = ext.scene_chain() ~= nil -- (mod51)
+    if armed and not chain and f and f:call("isAnyFadeOut") then
         fresh.fade_since = fresh.fade_since or t_now
         if t_now - fresh.fade_since > 15 then
             fresh.fade_since = nil
@@ -8656,13 +8815,13 @@ local function fade_watch(t_now)
             end
             -- (mod46) a lock that isn't ours is mostly the story waiting for a step only the partner's game
             -- made: the two are compared after 5 s, not at the next 90 s (at most every 20 s)
-            if not fresh.lock_mine and t_now - fresh.lock_since > 5 and t_now >= (fresh.lock_ask or 0)
+            if not chain and not fresh.lock_mine and t_now - fresh.lock_since > 5 and t_now >= (fresh.lock_ask or 0)
                 and ext.check and ext.check.waiting == nil and world_shared() then
                 fresh.lock_ask = t_now + 20
                 local st_l = session.status
                 pcall(ext.check.request, (st_l and st_l.is_host) and "story" or "automatic")
             end
-            if not fresh.lock_mine and t_now - fresh.lock_since > (armed and 8 or 30) then
+            if not chain and not fresh.lock_mine and t_now - fresh.lock_since > (armed and 8 or 30) then
                 fresh.lock_since = nil
                 -- (mod46) undone and locked again, 3 times in 5 minutes: undoing it doesn't help
                 local u = fresh.unlocks or {}
@@ -8670,13 +8829,6 @@ local function fade_watch(t_now)
                 u[#u + 1] = t_now
                 ext.unlock_t = t_now
                 while u[1] and t_now - u[1] > 300 do table.remove(u, 1) end
-                -- (mod48) the second time the host takes every step the guest is ahead on (the menu's "Take my
-                -- partner's story progress"): the scene that would have given them never played here
-                local st_u = session.status
-                if #u == 2 and st_u and st_u.is_host and world_shared() and ext.check then
-                    pcall(ext.check.request, "take")
-                    say("still locked: taking the story steps your partner is ahead on")
-                end
                 if #u >= 3 then
                     fresh.unlocks = nil
                     ext.stuck_t = t_now
@@ -8757,6 +8909,7 @@ ext.black_watch = function(t_now)
     local gm = sdk.get_managed_singleton("app.GuiManager")
     if #names == 0 or me.dead or (gm and gm:call("get_ActiveGuiWithPause")) then black.since = nil return end
     black.since = black.since or t_now
+    if ext.scene_chain() then return end -- (mod51) black on purpose: the next scene is loading
     if t_now - black.since < (ext.cut and ext.cut.jump and 20 or 5) or black.n >= 5 then return end
     black.since, black.n = nil, black.n + 1
     black.lift(f)
@@ -8788,6 +8941,7 @@ ext.fresh_ctrl = function(from, kind, data)
             and (me.chapter == "" or now() - (me.loaded_at or 0) < 5 or (in_cutscene and in_cutscene())) then
             return
         end
+        if ext.world_served then ext.world_served(from) end -- (mod52)
         if what == PLAY_START then
             if ext.on_peer_left then ext.on_peer_left(from) end -- a new game there: our whole world again
             local dm = sdk.get_managed_singleton("app.GameDifficultyManager")
@@ -9468,6 +9622,7 @@ local function story_repair(ours, theirs, from)
     local st = session.status
     if not (st and st.is_host) or not cfg.story_sync or not world_shared() then return end
     if theirs.chapter ~= me.chapter or ours.chapter ~= me.chapter then return end
+    if ext.old_world and ext.old_world(from) then return end -- (mod53)
     local old, cand, t, n, waiting = check.behind or {}, {}, now(), 0, false
     local calm = not ours.cut and not theirs.cut and #story.wait == 0 and (ext.settled == nil or ext.settled())
         and not ext.own_busy() -- (mod46) was: any lock, also the one that waits for these steps
@@ -9482,7 +9637,9 @@ local function story_repair(ours, theirs, from)
             if c.tries < 3 then
                 if calm and t - c.t >= 8 then
                     c.tries, c.t = c.tries + 1, t
-                    story_ctrl(from, MSG.STORY_FWD, string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, tonumber(h), w))
+                    ext.story_own = true
+                    pcall(story_ctrl, from, MSG.STORY_FWD, string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, tonumber(h), w))
+                    ext.story_own = nil
                     ext.dbg("story: flow %s was %d here, %d in the partner's game (their own step): taken", h, v, w)
                     n = n + 1
                 end
@@ -9517,7 +9674,9 @@ local function report(ours, theirs, from, why)
         for h, w in pairs(theirs.flows or {}) do
             local v = (ours.flows or {})[h] or 0
             if type(w) == "number" and w > v and n < 200 then
+                ext.story_manual = true -- (mod52) asked for by hand
                 pcall(story_ctrl, from, MSG.STORY_FWD, string.pack("<Bs1I4i4", MSG.STORY_FWD, me.chapter, tonumber(h), w))
+                ext.story_manual = nil
                 n = n + 1
             end
         end
@@ -9526,7 +9685,7 @@ local function report(ours, theirs, from, why)
     end
     if st and st.is_host and theirs.chapter == me.chapter and world_shared() then
         local nf, ng = 0, 0
-        story_repair(ours, theirs, from) -- (mod44)
+        story_repair(ours, theirs, from) -- (mod44; mod52 left it out, back in mod53)
         if cfg.story_sync then
             for i, e in ipairs(c.ahead or {}) do
                 if i > 100 then break end
@@ -10016,7 +10175,7 @@ end
 local safety = { last = nil, calm = nil }
 saves.safety_ok = function(t_now)
     local st = session.status
-    if not cfg.host_autosave or not (st and st.is_host) or loopback or not world_shared() then return false end
+    if not cfg.host_autosave2 or not (st and st.is_host) or loopback or not world_shared() then return false end
     if me.down or me.dead or me.grabbed or not can_save_now() or not (ext.settled and ext.settled()) then return false end
     if ext.player_busy() or #story.wait > 0 or saves.wait_slot ~= nil then return false end
     if t_now - (ext.unlock_t or -1000) < 300 or t_now - (ext.stuck_t or -1000) < 600 then return false end
@@ -10931,7 +11090,12 @@ do
     end
     for _, m in ipairs(sdk.find_type_definition("app.SaveServiceManager"):get_methods()) do
         local mn = m:get_name()
-        if mn == "requestLoad" or mn:match("^requestNewgame") then sdk.hook(m, on_change, nil) end
+        if mn == "requestLoad" or mn:match("^requestNewgame") then
+            sdk.hook(m, function()
+                pcall(ext.host_loads) -- (mod52) before our player is forgotten
+                on_change()
+            end, nil)
+        end
     end
     local tfc_t = sdk.find_type_definition("app.TitleFlowController")
     local m_ng = tfc_t and tfc_t:get_method("onNewGame")
@@ -12886,7 +13050,7 @@ re.on_draw_ui(function()
         if not (ext.fresh_hold and ext.fresh_hold()) then
             imgui.same_line()
             -- (modified build) menu buttons that change the game run in the game's update (ext.later), not from the UI
-            if imgui.button("Teleport to partner") then ext.later(function() say("%s", teleport_to_partner()) end) end
+            if imgui.button("Teleport to partner") and not ext.chain_says_wait() then ext.later(function() say("%s", teleport_to_partner()) end) end
             imgui.same_line()
             if imgui.button("Go to partner's chapter") then say("%s", go_to_partner_chapter()) end
         end
@@ -13106,11 +13270,11 @@ re.on_draw_ui(function()
         imgui.text_colored(string.format("%d door(s) here are held by a scene that isn't playing: they can't be pushed open.", stuck), 0xFF40C0FF)
         if imgui.button("Free stuck doors") then ext.doors_fix.run() end
     end
-    if imgui.button("Fix black screen") and ext.black_fix then ext.black_fix() end -- (mod45)
+    if imgui.button("Fix black screen") and ext.black_fix and not ext.chain_says_wait() then ext.black_fix() end -- (mod45)
     if imgui.button("Write what holds me (stuck report)") and ext.stuck_report then
         ext.later(function() ext.stuck_report("by hand") end)
     end
-    if imgui.button("Unstick my controls") and ext.unlock_stuck_player then
+    if imgui.button("Unstick my controls") and ext.unlock_stuck_player and not ext.chain_says_wait() then
         ext.later(ext.unlock_stuck_player)
         say("your controls: input locks let go")
     end
@@ -13159,7 +13323,7 @@ re.on_draw_ui(function()
     c, v = imgui.checkbox("Join as a co-op playthrough from the main menu (guest; your saves untouched)", cfg.fresh_join); if c then cfg.fresh_join, changed = v, true end
     c, v = imgui.checkbox("One item box for both players", cfg.box_sync); if c then cfg.box_sync, changed = v, true end
     c, v = imgui.checkbox("Save when the host saves (guest; an autosave)", cfg.save_with_host); if c then cfg.save_with_host, changed = v, true end
-    c, v = imgui.checkbox("Safety autosave every 10 minutes (host; an Auto slot)", cfg.host_autosave ~= false); if c then cfg.host_autosave, changed = v, true end
+    c, v = imgui.checkbox("Safety autosave every 10 minutes (host; replaces the Auto slot, may save in the middle of a mission step)", cfg.host_autosave2 == true); if c then cfg.host_autosave2, changed = v, true end
     c, v = imgui.checkbox("Go down instead of dying while your partner is with you", cfg.revive); if c then cfg.revive, changed = v, true end
     c, v = imgui.checkbox("Ammo, healing and materials: each player picks up their own", cfg.pickups_for_both); if c then cfg.pickups_for_both, changed = v, true end
     c, v = imgui.checkbox("Cutscenes: come to my partner and watch it together", cfg.cut_gather2 ~= false); if c then cfg.cut_gather2, changed = v, true end

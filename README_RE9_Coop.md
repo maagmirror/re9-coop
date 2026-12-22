@@ -119,7 +119,10 @@
 >   - Autoguardado de seguridad del host cada 10 min sin guardar, en un momento tranquilo (ranura Auto, nunca una manual; opción en el menú).
 > - **Informe de traba / Stuck report (mod49):** cuando los controles quedan tomados, el mod escribe en `reframework/data/re9coop_stuck.txt` qué los retiene; el log anota cada paso de historia y cada interacción. Es solo diagnóstico.
 > - **Entrar más rápido / Faster join (mod50):** si falta un pedazo del mundo del host se pide solo ese, tras 1 s (antes se esperaban 30 a 60 s y se pedía todo de nuevo); el host responde aunque esté en una cinemática; el mundo se manda en menos de medio segundo a quien está en el menú; si el menú todavía no estaba listo, ya no se empieza de cero. El log del invitado dice cuánto tardó.
-> - **Versión:** `0.17.2-mod50`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Trabado entre dos cinemáticas / Frozen between two cutscenes (mod51):** cuando la historia pasa de una escena a la siguiente, la pantalla en negro y el jugador quieto son normales mientras carga. El mod ya no levanta el negro, no fuerza los controles, no te teletransporta ni mete pasos del compañero en ese rato (45 s como máximo; los pasos, 25 s), y esos botones del menú avisan que esperes. Si una escena pedida no arranca, queda anotado en `re9coop_stuck.txt`.
+> - **Manda la historia del host / The host's story counts (mod52):** el host ya no toma solo la historia atrasada o adelantada del invitado, solo lo que el invitado hace en el momento (y el botón del menú, a mano). Cuando el host carga una partida (desde el menú o jugando), el invitado vuelve a entrar solo a ese mundo; mientras tanto no se acepta nada de su mundo viejo, y si ya entró al nuevo no se lo saca otra vez.
+> - **Misión que no avanza / Mission not moving on (mod53):** cada paso de historia que hace el invitado se repite a los 4 y 15 s por si se perdió, y el host vuelve a tomar los que hizo el invitado en este mismo mundo y no llegaron (los del mundo viejo, no). El autoguardado de seguridad queda apagado: podía guardar a mitad de un paso de la misión.
+> - **Versión:** `0.17.2-mod53`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
