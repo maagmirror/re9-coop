@@ -127,7 +127,8 @@
 > - **La misión iba y volvía / Mission going back and forth (mod55):** si tu juego hace tarde un paso que el compañero ya había hecho, la misión ya no retrocede.
 > - **Pantalla negra antes del jefe / Black screen before the boss (mod55):** desde que la historia pide una escena, el mod suelta del todo a enemigos y NPC. Si a los 10 s no arrancó, suelta a quien tiene agarrado a tu jugador; a los 20 s devuelve pantalla y controles y te lleva con tu compañero.
 > - **Enemigos que no se ven y pegan / Unseen enemies that hit (mod55):** una copia escondida queda dormida y no puede pegar ni agarrar.
-> - **Versión:** `0.17.2-mod55`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Entrar más fácil / Easier joining (mod56):** el invitado, parado en el menú principal, entra solo a la partida de un amigo con el que ya jugó (no si apretó Leave o si fue host la última vez). El host vuelve a abrir sesión al cargar partida si hosteó en las últimas 24 h. Si falla la conexión, reintenta 1 minuto. El amigo sale primero en el menú Co-op. Con tu propia partida cargada: mantener F9. Las dos cosas automáticas se apagan en el panel.
+> - **Versión:** `0.17.2-mod56`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

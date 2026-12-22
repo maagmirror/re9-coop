@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod55" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod56" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -64,6 +64,9 @@ local cfg = {
     share_drops = true,       -- what an enemy drops is there for both (one copy, unless each picks their own)
     public_lobby = false,     -- anyone with the lobby ID can join (otherwise friends and invitees)
     auto_rejoin = true,       -- a session that drops (or a game that crashed) is picked up again
+    auto_join = true,         -- (mod56) at the main menu: into the session of a friend we've played with, by itself
+    auto_host = true,         -- (mod56) whoever hosted in the last 24 h hosts again on loading a save (Leave ends it)
+    partners = {},            -- (mod56) hosts we've joined: { { id = Steam ID, name = }, ... }
     last_host = "",           -- the last session: the host's Steam ID, its lobby, ours?, when (os.time)
     last_lobby = "",
     last_was_host = false,
@@ -6739,6 +6742,9 @@ cut.watch_stuck = function(t)
     local m = mediator()
     local id = m and me.go and m:call("get_IsPlayingCutScene") and current_event(m) or nil
     -- (mod51) asked for and never seen playing: written down (351910, 2026-12-22)
+    -- (mod56) nor one asked for on the way into a chapter: that load takes minutes (410200, 2026-12-22), and the
+    -- rescue below would have lifted its black screen
+    if me.go == nil then cut.asked = nil end
     local ask = cut.asked
     local begun = ask and id == ask.id
     if ask and id and not begun then -- (mod55) one that never began may stand before it in the list
@@ -9785,11 +9791,30 @@ ext.fresh_draw = function()
     elseif fresh.phase == "loading_world" then
         msg = "Loading the host's world..."
     elseif fresh.phase == "asked" then
-        msg = "Connected to host lobby: waiting for host to be in-game..."
+        -- (mod56) what the wait is for
+        local st = session.status
+        local hp = st and st.owner and peers[st.owner]
+        local seen = hp and #hp.snaps > 0 and now() - (hp.last or 0) < 3
+        msg = seen and (hp.flags or 0) & 64 ~= 0 and "Connected: the host is in a cutscene, you go in when it ends"
+            or seen and "Connected: going in..."
+            or "Connected: the host is loading or at the main menu, you go in once they play"
     elseif fresh.phase == "starting" then
         msg = "Starting the co-op playthrough in the host's chapter..."
     elseif ext.fresh_hold() and me.go then
-        msg = "CO-OP PAUSED (your own save is loaded): Press Insert -> Click 'Return to Main Menu & Join Host Fresh'"
+        -- (mod56) no menu needed
+        msg = "CO-OP PAUSED (your own save is loaded): hold F9 to go to the main menu and join. What you haven't saved is lost"
+        local okk, down = pcall(function() return reframework:is_key_down(0x78) end)
+        if okk and down then
+            fresh.f9_t = fresh.f9_t or now()
+            if now() - fresh.f9_t > 1.5 and now() > (fresh.f9_next or 0) then
+                fresh.f9_next = now() + 20
+                ext.fresh_return_to_title()
+            end
+        else
+            fresh.f9_t = nil
+        end
+    elseif session.want then
+        msg = "Joining " .. session.want.name .. "..."
     end
     if msg == nil and me.go and now() < (fresh.stuck_till or 0) then -- (mod46)
         msg = "STORY STUCK: the HOST goes to the main menu and loads the last save; the guest rejoins by itself"
@@ -11236,6 +11261,68 @@ ext.join_any = function(text)
     end
     return false
 end
+-- (mod56) into a friend's session (f: an entry of net.friends()), or a lobby alone (a Steam invite). One refusal
+-- or an old lobby number ended it; now it's tried again for a minute, with the lobby the friend has by then.
+ext.join_friend = function(f)
+    if net == nil then return false end
+    session.left, session.rj = false, nil
+    session.want = { id = f.id, name = f.name or "your friend", lobby = f.lobby, till = now() + 60, next = now() + 4, n = 1 }
+    say("joining %s...", session.want.name)
+    return net.join(f.lobby)
+end
+ext.join_tick = function(st, t, busy)
+    local w = session.want
+    if w then
+        if st.state == "in_lobby" or session.left then
+            session.want = nil
+        elseif not busy and t >= w.next then
+            if t > w.till then
+                session.want = nil
+                say("couldn't join %s: %s", w.name, (st.error or "") ~= "" and tostring(st.error) or "no answer")
+                return
+            end
+            for _, f in ipairs(w.id and net.friends() or {}) do
+                if f.id == w.id and f.lobby ~= "" then w.lobby = f.lobby end
+            end
+            w.n, w.next = w.n + 1, t + 4
+            say("joining %s: try %d", w.name, w.n)
+            net.join(w.lobby)
+        end
+        return
+    end
+    -- a host we've played with before has a session open and we stand at the main menu: in. Not for whoever was the
+    -- host last time, nor after pressing Leave; after the host ended it, only into a new one.
+    local at_title = me.go == nil and ext.fresh and ext.fresh.title and not ext.fresh.active and ext.fresh.phase == nil
+    if not at_title then session.title_since = nil return end
+    session.title_since = session.title_since or t
+    if not cfg.auto_join or not cfg.fresh_join or cfg.last_was_host or busy or session.rj or st.state == "in_lobby"
+        or (session.left and not session.ended) or _G.re9coop_test_no_rejoin
+        or t - session.title_since < 2 or t < (session.next_auto or 0) then return end
+    session.next_auto = t + 4
+    for _, f in ipairs(net.friends() or {}) do
+        if f.lobby ~= "" and f.lobby ~= session.ended then
+            for _, k in ipairs(cfg.partners) do
+                if k.id == f.id then
+                    say("%s has a session open", f.name)
+                    ext.join_friend(f)
+                    return
+                end
+            end
+        end
+    end
+end
+ext.remember_host = function(id, name)
+    for _, k in ipairs(cfg.partners) do
+        if k.id == id then return end
+    end
+    table.insert(cfg.partners, 1, { id = id, name = name or "" })
+    while #cfg.partners > 10 do table.remove(cfg.partners) end
+    save_cfg()
+end
+if #cfg.partners == 0 and cfg.last_host ~= "" and not cfg.last_was_host and not cfg.last_direct then
+    ext.remember_host(cfg.last_host) -- the one from before this version
+end
+
 -- this PC's addresses for the others to join (VPN ones first), looked up every 10 s
 ext.direct_addrs = function()
     local t = os.clock()
@@ -11278,7 +11365,7 @@ local function tick_session(t_now)
             session.guest_of, session.last_owner = nil, nil
             local bye = ext.last_bye
             if bye and bye.id == hid and now() - bye.t < 30 then
-                session.left = true
+                session.left, session.ended = true, st.lobby
                 say("the host ended the co-op session")
             else
                 session.host_lost = { id = hid, t = t_now }
@@ -11324,8 +11411,7 @@ local function tick_session(t_now)
         local lobby = net.pending_join()
         if lobby then
             say("joining lobby %s from a Steam invite", lobby)
-            session.left = false
-            net.join(lobby)
+            ext.join_friend({ lobby = lobby, name = "the lobby you were invited to" })
         end
     end
     -- Reconnecting: a session that drops without "Leave" (a Steam hiccup) is picked up again for 3
@@ -11340,7 +11426,13 @@ local function tick_session(t_now)
             cfg.last_direct = st.direct == true
             save_cfg()
         end
-        session.was_in, session.rj, session.left = true, nil, false
+        session.was_in, session.rj, session.left, session.ended = true, nil, false, nil
+        if not st.is_host and not st.direct and st.owner ~= "" and st.owner ~= st.me and session.known ~= st.owner then
+            session.known = st.owner
+            local nm
+            for _, m in ipairs(st.members or {}) do if m.id == st.owner then nm = m.name end end
+            ext.remember_host(st.owner, nm)
+        end
     elseif session.was_in and not busy then
         session.was_in = false
         if cfg.auto_rejoin and not session.left then
@@ -11354,11 +11446,12 @@ local function tick_session(t_now)
         and not _G.re9coop_test_no_rejoin then -- (dev bridge: tests never pick an old session up)
         session.started = true
         local age = os.time() - cfg.last_t
-        if age < (cfg.last_was_host and 600 or 1800) then
+        if age < (cfg.last_was_host and (cfg.auto_host and 86400 or 600) or 1800) then
             session.rj = { till = t_now + 180, next = t_now + 2, tries = 0 }
             say(cfg.last_was_host and "hosting your co-op session again (Leave to stop)" or "looking for your partner's co-op session...")
         end
     end
+    ext.join_tick(st, t_now, busy)
     local rj = session.rj
     if rj and st.state ~= "in_lobby" and not busy and t_now >= rj.next then
         if t_now > rj.till then
@@ -12542,6 +12635,25 @@ local function build_lobby_rows()
                     action = function() end,
                 }
             end
+            if lobby.friends == nil or t_now - lobby.friends_t > 4 then
+                lobby.friends = net.friends()
+                lobby.friends_t = t_now
+            end
+            -- (mod56) first in the list: Co-op, confirm, and in
+            local any_friend, playing = false, {}
+            for _, f in ipairs(lobby.friends or {}) do
+                if f.lobby ~= "" then
+                    any_friend = true
+                    rows[#rows + 1] = {
+                        id = "jf_" .. tostring(f.id),
+                        label = "Join Friend: " .. f.name,
+                        desc = "Join " .. f.name .. "'s open co-op session.",
+                        action = function() ext.join_friend(f) end,
+                    }
+                else
+                    playing[#playing + 1] = f.name
+                end
+            end
             local steam_ok = st and st.steam
             rows[#rows + 1] = {
                 id = "host",
@@ -12571,31 +12683,12 @@ local function build_lobby_rows()
                     end,
                 }
             end
-            if lobby.friends == nil or t_now - lobby.friends_t > 6 then
-                lobby.friends = net.friends()
-                lobby.friends_t = t_now
-            end
-            local any_friend = false
-            for _, f in ipairs(lobby.friends or {}) do
-                if f.lobby ~= "" then
-                    any_friend = true
-                    local fid, fname = f.lobby, f.name
-                    rows[#rows + 1] = {
-                        id = "jf_" .. tostring(f.id),
-                        label = "Join Friend: " .. fname,
-                        desc = "Join " .. fname .. "'s open co-op lobby.",
-                        action = function()
-                            if ext.session then ext.session.left, ext.session.rj = false, nil end
-                            net.join(fid)
-                        end,
-                    }
-                end
-            end
             if not any_friend then
                 rows[#rows + 1] = {
                     id = "friends_refresh",
                     label = "Friends (Refresh)",
-                    desc = "No Steam friends hosting right now. Click to refresh.",
+                    desc = #playing > 0 and (table.concat(playing, ", ") .. " in the game, with no session open yet. This list looks again by itself.")
+                        or "No Steam friends hosting right now. This list looks again by itself.",
                     action = function()
                         lobby.friends = net.friends()
                         lobby.friends_t = ext.now()
@@ -12841,6 +12934,14 @@ local function sync_ui1010_list(ui)
 
     if lobby.open then
         local rows = build_lobby_rows()
+        -- (mod56) a friend's row coming or going mustn't put another one under the cursor
+        local keep
+        pcall(function()
+            local at = h:call("get_SelectItemIndex")
+            local was = lobby.rows and lobby.rows[at + 1]
+            if was == nil or (rows[at + 1] and rows[at + 1].id == was.id) then return end
+            for i, x in ipairs(rows) do if x.id == was.id then keep = i - 1 end end
+        end)
         lobby.rows = rows
         local parts = {}
         for i, r in ipairs(rows) do parts[i] = r.id .. "=" .. r.label end
@@ -12851,7 +12952,9 @@ local function sync_ui1010_list(ui)
             pcall(function() prev_idx = h:call("get_SelectItemIndex") end)
             local vals = {}
             for i = 1, #rows do vals[i] = 0 end
-            call_update_items(ui, vals, prev_idx or 0)
+            call_update_items(ui, vals, keep or prev_idx or 0)
+        elseif keep then
+            pcall(h.call, h, "setSelectItemIndex(System.Int32)", keep)
         end
         lobby.rows_sig = sig
         apply_ui1010_labels(ui)
@@ -13601,8 +13704,7 @@ re.on_draw_ui(function()
             for _, f in ipairs(ui.friends) do
                 if f.lobby ~= "" then
                     if imgui.button("Join " .. f.name .. "##" .. f.id) then
-                        session.left, session.rj = false, nil
-                        net.join(f.lobby)
+                        ext.join_friend(f)
                     end
                 else
                     imgui.text("  " .. f.name .. " (not hosting)")
@@ -13772,6 +13874,8 @@ re.on_draw_ui(function()
     c, v = imgui.checkbox("Enemies: the host runs them all (zombies by the guest won't chase the guest)", cfg.host_runs_all == true); if c then cfg.host_runs_all, changed = v, true end
     c, v = imgui.checkbox("Name tags", cfg.nametags); if c then cfg.nametags, changed = v, true end
     c, v = imgui.checkbox("Partner HUD card (top-right)", cfg.partner_hud); if c then cfg.partner_hud, changed = v, true end
+    c, v = imgui.checkbox("Join my friend's session by itself (at the main menu)", cfg.auto_join); if c then cfg.auto_join, changed = v, true end
+    c, v = imgui.checkbox("Host again by itself when I load a save (if I hosted in the last 24 hours)", cfg.auto_host); if c then cfg.auto_host, changed = v, true end
     c, v = imgui.checkbox("Co-op lobby on Main Menu", cfg.title_coop_menu)
     if c then
         cfg.title_coop_menu, changed = v, true
