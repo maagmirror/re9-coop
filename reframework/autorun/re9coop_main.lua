@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod45" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod48" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -48,6 +48,7 @@ local cfg = {
     follow_host = true,       -- the guest goes to the host's chapter
     fresh_join = true,        -- the guest joins from the main menu into a co-op playthrough (own saves untouched)
     box_sync = true,          -- one item box for both players
+    host_autosave = true,     -- (mod48) the host's game autosaves every 10 minutes in co-op, in a calm moment
     save_with_host = true,    -- the guest's game autosaves whenever the host's game saves
     revive = true,            -- a lethal hit downs you while your partner is with you; they get you up
     pickups_for_both = true,
@@ -880,6 +881,30 @@ function Puppet:set_weapon(w, mat_legacy)
         if mm then self.weapon_meshc:call("set_Material", mm) end
     end
     self.weapon:call("set_DrawSelf", self.visible and mesh_path ~= "")
+    self.weapon_check = not same_res and mesh_path ~= "" and now() + 5 or self.weapon_check
+end
+
+-- (mod48) A weapon whose model this game doesn't have (wp0117: "Missing file", 2026-12-22): 5 s later the
+-- copy's mesh still has no materials. It holds the model of our own weapon instead of nothing.
+function Puppet:weapon_fallback(t_now)
+    if self.weapon_check == nil or t_now < self.weapon_check or self.weapon_meshc == nil then return end
+    self.weapon_check = nil
+    local ok, n = pcall(self.weapon_meshc.call, self.weapon_meshc, "get_MaterialNum")
+    if not ok or type(n) ~= "number" or n > 0 then return end
+    local c = me.go and me.go:call("get_Transform"):call("get_Child")
+    while c do
+        local go = c:call("get_GameObject")
+        local m = (go:call("get_Name") or ""):match("^arm") and go:call("getComponent(System.Type)", TYPE_MESH)
+        local h = m and m:call("getMesh")
+        if h and (h:call("get_ResourcePath") or "") ~= "" and h:call("get_ResourcePath") ~= self.weapon_mesh then
+            self.weapon_meshc:call("setMesh", h)
+            local mt = m:call("get_Material")
+            if mt then self.weapon_meshc:call("set_Material", mt) end
+            say("%s's weapon model isn't in this game (%s): showing one of yours", tostring(self.name), tostring(self.weapon_mesh))
+            return
+        end
+        c = c:call("get_Next")
+    end
 end
 
 -- The partner's weapon bones (from me.weapon_bones) on our copy of the weapon; the ones they stop
@@ -1078,11 +1103,16 @@ end
 -- (modified build) diagnostic log: what the door and enemy sync did and why, the last 600 lines, written
 -- to reframework/data/re9coop_debug.log every 5 s (cfg.debug_log). Send it along with a bug report.
 ext.dbg_lines, ext.dbg_flush_t = {}, 0
+-- (mod46) the last run's log is kept: a restart after getting stuck wrote over what showed why
+pcall(function()
+    local old = fs.read("re9coop_debug.log")
+    if type(old) == "string" and #old > 0 then fs.write("re9coop_debug.prev.log", old) end
+end)
 ext.dbg = function(fmt, ...)
     if not cfg.debug_log then return end
     local ok, msg = pcall(string.format, fmt, ...)
     local l = ext.dbg_lines
-    l[#l + 1] = string.format("%.2f %s %s", os.clock(), me.chapter or "", ok and msg or fmt)
+    l[#l + 1] = string.format("%s %.2f %s %s", os.date("%H:%M:%S"), os.clock(), me.chapter or "", ok and msg or fmt)
     ext.dbg_dirty = true -- (mod42)
     if #l > 800 then table.move(l, #l - 599, #l, 1) for i = #l, 601, -1 do l[i] = nil end end
 end
@@ -1479,7 +1509,8 @@ local function on_pose(from, data, t_now)
     local sample = t_now - s.t
     p.off = (p.off == nil) and sample or math.min(p.off + 0.0005, sample)
     -- (mod43) back after more than 10 s without a word (a network blip): the host sends its world again
-    if p.last and t_now - p.last > 10 then p.gap_back = true end
+    -- (mod46) not the first time we hear of them: that's a join, which sends it all by itself
+    if #p.snaps > 0 and t_now - p.last > 10 then p.gap_back = true end
     p.last = t_now
     p.chapter = s.chapter
     p.flags = s.flags
@@ -1524,6 +1555,7 @@ local function update_peer(p, t_now)
     pup:build_step()
     if pup.state ~= "ready" then return end
     if p.weapon then pup:set_weapon(p.weapon) end
+    pcall(pup.weapon_fallback, pup, t_now) -- (mod48)
     pup:update_fx(t_now)
     local snaps = p.snaps
     local stale = t_now - p.last > 5
@@ -3106,6 +3138,7 @@ world = {
 world_reset = function()
     world.doors, world.door_ids, world.items, world.item_ids, world.taken = {}, {}, {}, {}, {}
     world.pending_taken = {}
+    world.pos_ids = {}
     world.index_t, world.applied_at, world.sent_at, world.out = 0, {}, {}, {}
     -- door angle state from the scene we left: a drive or a "mine" mark kept across a load screen
     -- moved (or froze) the same door in the next visit; init_key cleared so the host sends again
@@ -3138,26 +3171,52 @@ local function scene_components(type_obj)
     return ok and list or {}
 end
 
+-- (mod46) an all-zero id is no id: every door made without one had the same, and one door's angle went
+-- to another (or waited for good, "door 00000000 ... no such door loaded here")
+local function no_id(id)
+    return type(id) ~= "string" or id:find("[^0%-{}]") == nil
+end
+
 local function id_string(holder)
     local ok, id = pcall(function() return holder:call("get_ContextID"):call("ToString") end)
-    return ok and id or nil
+    return ok and not no_id(id) and id or nil
 end
 
 local function refresh_world(t_now, force)
     if not force and t_now < world.index_t and world.index_chapter == me.chapter then return end
     local doors, door_ids, items, item_ids = {}, {}, {}, {}
+    local by_pos, pos_ids = {}, {} -- (only doors still here: an address may be used again)
     for _, d in ipairs(scene_components(TYPE_DOOR)) do
         local ok_id, id = pcall(function()
             local core = d:call("get_GameObject"):call("getComponent(System.Type)", TYPE_GIMMICK_CORE)
             return core and id_string(core) or nil
         end)
-        if ok_id and id then doors[id], door_ids[d:get_address()] = d, id end
+        if ok_id and id then
+            doors[id], door_ids[d:get_address()] = d, id
+        else
+            -- (mod48) no id of its own: named by where it stands, the same in both games. Two at one spot
+            -- can't be told apart: neither is shared.
+            local a = d:get_address()
+            local okp, pid = pcall(function()
+                if world.pos_ids and world.pos_ids[a] then return world.pos_ids[a] end
+                local p = d:call("get_GameObject"):call("get_Transform"):call("get_Position")
+                return string.format("pos:%.1f,%.1f,%.1f", p.x, p.y, p.z)
+            end)
+            if okp and pid then
+                pos_ids[a] = pid
+                if by_pos[pid] == nil then by_pos[pid] = d else by_pos[pid] = false end
+            end
+        end
+    end
+    for pid, d in pairs(by_pos) do
+        if d then doors[pid], door_ids[d:get_address()] = d, pid end
     end
     for _, it in ipairs(scene_components(TYPE_ITEM)) do
         local id = id_string(it)
         if id then items[id], item_ids[it:get_address()] = it, id end
     end
     world.doors, world.door_ids, world.items, world.item_ids = doors, door_ids, items, item_ids
+    world.pos_ids = pos_ids
     local warming = t_now - (me.loaded_at or 0) < 12 or (world.angle and world.angle.pending and next(world.angle.pending) ~= nil)
     world.index_t = t_now + ((next(doors) ~= nil and not warming) and 5 or 0.5)
     world.index_chapter = me.chapter
@@ -3292,6 +3351,7 @@ end
 
 world.angle_ctrl = function(data, from)
     local _, chapter, id, a, final = string.unpack("<Bs1s1fB", data)
+    if no_id(id) then return end -- (mod46)
     if chapter ~= me.chapter then ext.dbg("door %s angle %.1f dropped: partner in %s", id:sub(1, 8), a, chapter) return end
     if now() - ((world.mine_at or {})[id] or -10) < 1.5 then -- ours just now
         -- both moving it: the host's angle wins (a guest lets go of it), the host keeps its own
@@ -5510,6 +5570,8 @@ story_late = function(t_now)
             if pid ~= LOOPBACK_ID and p.chapter == me.chapter and #p.snaps > 0
                 and not story.full_synced[pid] and ext.may_full_sync(st_net, pid) then
                 story.full_synced[pid] = true
+                story.full_sync_t = story.full_sync_t or {}
+                story.full_sync_t[pid] = t_now
                 local n = 0
                 for hash, value in pairs(progress_list()) do
                     if value ~= 0 then
@@ -5544,7 +5606,8 @@ story_late = function(t_now)
             end
         end
     end
-    if #story.wait > 0 and (ext.settled == nil or ext.settled()) and not ext.story_hold() then
+    if #story.wait > 0 and (((ext.settled == nil or ext.settled()) and not ext.story_hold())
+        or (ext.cut and ext.cut.forced and me.go)) then -- (mod48) forced: see cut.watch_stuck
         local wait = story.wait
         story.wait = {}
         ext.later(function()
@@ -6164,6 +6227,7 @@ cut.dup_skip = nil -- { id, till }: our own start of a scene we've had as a copy
 -- here (the partner's game had it, ours got stuck before it) can be played by hand from the menu
 cut.SEEN_FILE = "re9coop_cutscenes.json"
 cut.seen = nil
+cut.RUN = tostring(os.time()) -- (mod46) this run of the game, see the menu's list
 cut.load_seen = function()
     if cut.seen then return cut.seen end
     local ok, s = pcall(fs.read, cut.SEEN_FILE)
@@ -6174,7 +6238,7 @@ end
 cut.remember = function(id, n, label, b, who)
     local list = cut.load_seen()
     for i = #list, 1, -1 do if list[i].id == id and list[i].chapter == me.chapter then table.remove(list, i) end end
-    list[#list + 1] = { id = id, n = n, label = label, b = b, chapter = me.chapter, who = who, t = os.date("%m-%d %H:%M") }
+    list[#list + 1] = { id = id, n = n, label = label, b = b, chapter = me.chapter, who = who, t = os.date("%m-%d %H:%M"), run = cut.RUN }
     while #list > 40 do table.remove(list, 1) end
     pcall(fs.write, cut.SEEN_FILE, json.dump_string(list))
 end
@@ -6186,6 +6250,7 @@ if M_PLAY then
         cut.played[id] = t
         -- (mod45) for the story's wait and the black screen watch
         cut.started_t, cut.jump = t, false
+        ext.dbg("scene %d starts here (%s)", id, cut.mirroring and "a copy, or by hand" or "our own story")
         pcall(function()
             local l = sdk.to_managed_object(args[5]):call("ToString")
             cut.jump = type(l) == "string" and l:find("GameJump", 1, true) ~= nil
@@ -6216,6 +6281,9 @@ ext.cut_ctrl = function(from, kind, data)
     if not world_shared() then return end
     if kind == MSG.CUT_PLAY then
         local _, chapter, id, n, label, b = string.unpack("<Bs1i4i4s2B", data)
+        ext.dbg("scene %d started in the partner's game (%s)", id, chapter)
+        cut.partner_play = cut.partner_play or {}
+        cut.partner_play[id] = now()
         if chapter == me.chapter then
             cut.mirror = { id = id, n = n, label = label, b = b == 1, at = now() + 3, sent = now(), from = from }
             -- where the partner stood as it started (in it, the scene moves their character)
@@ -6246,15 +6314,74 @@ ext.cut_play_saved = function(e)
         say("can't play a cutscene right now (one is playing, or you're not in the game)")
         return
     end
+    -- (mod46) one just asked for takes a moment to show as playing: a second click started another scene on
+    -- top of it (351210 and 351800 0.5 s apart, 2026-12-22)
+    if now() - (cut.started_t or -100) < 10 then
+        say("a cutscene was started a moment ago: wait 10 s before playing another")
+        return
+    end
     cut.mirroring = true
     local ok, err = pcall(M_PLAY.call, M_PLAY, m, e.id, e.n, e.label, e.b, nil, nil)
     cut.mirroring = false
     say(ok and "playing the cutscene %s" or "couldn't play the cutscene %s: " .. tostring(err), e.label)
 end
 
+-- (mod46) A scene that never ends here: while it plays, the partner's steps wait for its end, and it may be
+-- waiting for one of them. When a partner has seen the same scene to its end and ours has run 45 s longer
+-- than theirs, it's skipped the game's own way (so the story gets its end).
+cut.watch_stuck = function(t)
+    if t < (cut.stuck_t or 0) then return end
+    cut.stuck_t = t + 0.5
+    for _, p in pairs(peers) do
+        local live = t - (p.last or 0) < 2 and p.chapter == me.chapter
+        local inside = live and (p.flags or 0) & FLAG_CUTSCENE ~= 0
+        if not live then
+            p.cut_from, p.cut_len = nil, nil
+        elseif inside then
+            p.cut_from, p.cut_len = p.cut_from or t, nil
+        elseif p.cut_from then
+            p.cut_len, p.cut_began, p.cut_from = t - p.cut_from, p.cut_from, nil
+        end
+    end
+    local m = mediator()
+    local id = m and me.go and m:call("get_IsPlayingCutScene") and current_event(m) or nil
+    if id == nil or cut.run_id ~= id then
+        if cut.run_id then ext.dbg("scene %d ended here after %.0f s", cut.run_id, t - cut.run_t) end
+        cut.run_id, cut.run_t, cut.run_try, cut.forced = id, t, 0, nil
+        return
+    end
+    if t - cut.run_t < 60 or cut.run_try >= 3 or not cfg.skip_together or not world_shared() then return end
+    local shared = (cut.partner_play and cut.partner_play[id]) or (cut.sent_at and cut.sent_at[id])
+    if shared == nil or cut.run_t - shared > 60 then return end
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID and p.cut_len and math.abs(p.cut_began - cut.run_t) < 60 and t - cut.run_t > p.cut_len + 45 then
+            cut.run_try = cut.run_try + 1
+            cut.stuck_t = t + 5
+            local ok, done = false, false
+            if m:call("get_IsSkippable") then
+                cut.replaying = true
+                ok, done = pcall(m.call, m, "skip(System.Object)", m)
+                cut.replaying = false
+            end
+            if ok and done then
+                cut.fade_check = t + 8
+                if ext.fade_arm then ext.fade_arm() end
+                say("this cutscene ended for your partner a while ago and not here: skipped it")
+            elseif cut.run_try == 3 then
+                -- (mod48) last resort: the partner's waiting steps are let in, one of them may end it
+                cut.forced = id
+                if ext.fresh then ext.fresh.stuck_till = t + 60 end
+                say("a cutscene doesn't end here and can't be skipped: the HOST goes to the main menu and loads the last save")
+            end
+            return
+        end
+    end
+end
+
 -- inside the game's GUI update
 ext.cut_gui = function()
     local t = now()
+    pcall(cut.watch_stuck, t)
     local mr = cut.mirror
     -- (mod23) far from the partner (30 m): we're brought next to them first, then it plays here too (the
     -- scene's area is loaded there). Before, it didn't play here at all and the story went on without
@@ -6282,8 +6409,13 @@ ext.cut_gui = function()
     if cut.later and t >= (cut.later_t or 0) then
         cut.later_t = t + 1
         local m1 = mediator()
+        -- (mod46) only an interaction of our own holds it. The partner's story step can lock our controls
+        -- until this very scene has played: it waited for the lock and the lock for it, for good.
+        local locked = ext.player_busy and ext.player_busy()
+        local own = locked and t - (ext.own_interact_t or -100) < 60
         local calm = me.go and m1 and not m1:call("get_IsPlayingCutScene") and not me.down and not me.dead
-            and not (ext.player_busy and ext.player_busy()) and (ext.settled == nil or ext.settled())
+            and not own and (ext.settled == nil or ext.settled())
+        cut.locked_since = locked and not own and (cut.locked_since or t) or nil
         for id, lt in pairs(cut.later) do
             if lt.chapter ~= me.chapter or t - lt.sent > 900 or (cut.played[id] and cut.played[id] > lt.sent) then
                 cut.later[id] = nil
@@ -6298,6 +6430,14 @@ ext.cut_gui = function()
                         cut.copied = cut.copied or {}
                         cut.copied[lt.id] = t
                         say("playing the cutscene your partner saw here")
+                    end
+                    break
+                elseif okd and not lt.fetched and cut.locked_since and t - cut.locked_since > 5 then
+                    -- (mod46) locked by the story and too far to walk there: brought to where it plays, once
+                    lt.fetched = true
+                    ext.dbg("scene %d waits %.0f m away and our controls are locked: going there", id, d)
+                    if ext.warp_to(lt.pos, lt.rot) then
+                        say("your controls wait for your partner's cutscene: bringing you to it")
                     end
                     break
                 end
@@ -6324,7 +6464,7 @@ ext.cut_gui = function()
         end
         if not near and mr.pos and not (mine and t - mine < cut.REPLAY_WINDOW) then
             cut.later = cut.later or {}
-            cut.later[mr.id] = { id = mr.id, n = mr.n, label = mr.label, b = mr.b, pos = mr.pos, sent = mr.sent, chapter = me.chapter }
+            cut.later[mr.id] = { id = mr.id, n = mr.n, label = mr.label, b = mr.b, pos = mr.pos, rot = mr.rot, sent = mr.sent, chapter = me.chapter }
         end
         -- (mod39) near, and another scene still playing here (back-to-back scenes, ours a few seconds behind):
         -- it waits for it (up to 3 minutes) instead of being dropped for good
@@ -6399,6 +6539,7 @@ end
 -- that answer before it sends its world, so it never winds a partner who stayed back.
 do
 local STAYED = 1
+local FROM_TITLE = 2 -- (mod46) loaded from the main menu (a save, a restarted game), not a game over's retry
 local sync = { partner_stayed = false, resync_to = nil, stats = { resyncs = 0 } }
 ext.sync = sync
 
@@ -6472,6 +6613,18 @@ ext.loaded_ctrl = function(from, _, data)
         sync.partner_stayed = true
         return
     end
+    -- (mod46) The host loaded a save from the main menu: its world is the one that counts, and ours is from
+    -- before. We sent ours, as after a game over: the host restarted to get out of a stuck story and got
+    -- the stuck one back (180 steps, Chap3_05, 2026-12-22). Now we go back to the menu and join its world.
+    local st_net = session.status
+    if flag == FROM_TITLE and st_net and not st_net.is_host and from == st_net.owner then
+        local okf, fr = pcall(function() return ext.fresh end)
+        if okf and fr and fr.active and cfg.fresh_join and ext.fresh_return_to_title then
+            say("the host loaded a save: joining its world again")
+            ext.fresh_return_to_title()
+            return
+        end
+    end
     -- (mod39) the partner loaded: our dead list and who runs what again (its lists were cleared)
     if foes.dead_sent_peers then foes.dead_sent_peers[from] = nil end
     foes.next_full_owners = 0
@@ -6492,14 +6645,16 @@ end
 -- tell the partners once our game has loaded (up to 10 s, until someone is there)
 ext.sync_late = function(t_now)
     if me.announce_load == nil or me.go == nil then return end
-    if t_now > me.announce_load then
-        me.announce_load = nil
+    -- (mod46) a minute more after the main menu: the partner's connection may come back later than our load
+    if t_now > me.announce_load + (ext.from_title and 50 or 0) then
+        me.announce_load, ext.from_title = nil, nil
         return
     end
     local p = partner_to_follow and partner_to_follow()
     if not world_shared() or p == nil or p.id == LOOPBACK_ID then return end
     me.announce_load = nil
-    send_ctrl(string.pack("<Bs1B", MSG.LOADED, me.chapter, 0))
+    send_ctrl(string.pack("<Bs1B", MSG.LOADED, me.chapter, ext.from_title and FROM_TITLE or 0))
+    ext.from_title = nil
 end
 end
 
@@ -8313,6 +8468,12 @@ ext.player_busy = function()
     return busy
 end
 
+-- (mod46) busy with something we began ourselves. A lock the story put on us isn't: it's often waiting for
+-- the very step or change that was being held back until it ended.
+ext.own_busy = function(secs)
+    return ext.player_busy() and now() - (ext.own_interact_t or -100) < (secs or 60)
+end
+
 -- Outside those 2 minutes the input lock is watched too, while the world is shared, with a longer wait:
 -- a partner's step (a fuse picked up, v0.16.1 tester in Chap3_10) can start a level flow here that locks
 -- our input until an interaction that only the partner's game had ends; the menu and the inventory still
@@ -8356,6 +8517,7 @@ local function fade_watch(t_now)
         if il or pl or (ok_o and occ) then
             if fresh.lock_since == nil then
                 fresh.lock_since = t_now
+                ext.dbg("controls locked: interact %s, pause %s, occupied %s", tostring(il), tostring(pl), tostring(ok_o and occ)) -- (mod46)
                 -- began right after an interaction of our own: our puzzle / item, not a stuck lock
                 fresh.lock_mine = t_now - (ext.own_interact_t or -100) < 3
             end
@@ -8367,8 +8529,35 @@ local function fade_watch(t_now)
             -- (mod8b) a lock that isn't ours (a partner's story step started a level flow here, a join) is
             -- undone as in the original: after a transition in 8 s, otherwise in 30 s. Only one that began
             -- with our own interaction is left alone.
+            -- (mod46) a lock that isn't ours is mostly the story waiting for a step only the partner's game
+            -- made: the two are compared after 5 s, not at the next 90 s (at most every 20 s)
+            if not fresh.lock_mine and t_now - fresh.lock_since > 5 and t_now >= (fresh.lock_ask or 0)
+                and ext.check and ext.check.waiting == nil and world_shared() then
+                fresh.lock_ask = t_now + 20
+                local st_l = session.status
+                pcall(ext.check.request, (st_l and st_l.is_host) and "story" or "automatic")
+            end
             if not fresh.lock_mine and t_now - fresh.lock_since > (armed and 8 or 30) then
                 fresh.lock_since = nil
+                -- (mod46) undone and locked again, 3 times in 5 minutes: undoing it doesn't help
+                local u = fresh.unlocks or {}
+                fresh.unlocks = u
+                u[#u + 1] = t_now
+                ext.unlock_t = t_now
+                while u[1] and t_now - u[1] > 300 do table.remove(u, 1) end
+                -- (mod48) the second time the host takes every step the guest is ahead on (the menu's "Take my
+                -- partner's story progress"): the scene that would have given them never played here
+                local st_u = session.status
+                if #u == 2 and st_u and st_u.is_host and world_shared() and ext.check then
+                    pcall(ext.check.request, "take")
+                    say("still locked: taking the story steps your partner is ahead on")
+                end
+                if #u >= 3 then
+                    fresh.unlocks = nil
+                    ext.stuck_t = t_now
+                    fresh.stuck_till = t_now + 60
+                    say("the story keeps locking your controls: the HOST goes to the main menu and loads the last save, the guest joins again by itself")
+                end
                 ext.later(unlock_stuck_player)
                 say(armed and "player input was stuck after transition: unlocked" or "player input was locked for 30 s outside a cutscene: unlocked")
             elseif fresh.lock_mine and t_now - fresh.lock_since > 120 and not fresh.lock_hinted then
@@ -8702,6 +8891,7 @@ ext.fresh_late = function(t_now)
     if t_now >= fresh.title_t then
         fresh.title_t = t_now + 1
         fresh.title = me.go == nil and title_controller() ~= nil
+        if fresh.title then ext.from_title = true end -- (mod46) see ext.sync_late
     end
     -- back at the main menu after playing it (not while the new game is still on its way)
     if fresh.active and fresh.title and fresh.phase ~= "starting" and fresh.phase ~= "loading_world" then
@@ -8846,6 +9036,9 @@ ext.fresh_draw = function()
         msg = "Starting the co-op playthrough in the host's chapter..."
     elseif ext.fresh_hold() and me.go then
         msg = "CO-OP PAUSED (your own save is loaded): Press Insert -> Click 'Return to Main Menu & Join Host Fresh'"
+    end
+    if msg == nil and me.go and now() < (fresh.stuck_till or 0) then -- (mod46)
+        msg = "STORY STUCK: the HOST goes to the main menu and loads the last save; the guest rejoins by itself"
     end
     if msg then draw.text(msg, 960 - #msg * 3.5, 80, 0xFF80FFFF) end
 end
@@ -9118,7 +9311,7 @@ local function story_repair(ours, theirs, from)
     if theirs.chapter ~= me.chapter or ours.chapter ~= me.chapter then return end
     local old, cand, t, n, waiting = check.behind or {}, {}, now(), 0, false
     local calm = not ours.cut and not theirs.cut and #story.wait == 0 and (ext.settled == nil or ext.settled())
-        and not (ext.player_busy and ext.player_busy())
+        and not ext.own_busy() -- (mod46) was: any lock, also the one that waits for these steps
     for h, w in pairs(theirs.own or {}) do
         local v = (ours.flows or {})[h] or 0
         if type(w) == "number" and w > v and (theirs.flows or {})[h] == w then
@@ -9184,9 +9377,15 @@ local function report(ours, theirs, from, why)
         end
         -- (mod39) not while the partner's changes wait in our queue (a scene, an interaction, a load): the
         -- difference was theirs not yet applied here, and our old state locked their door again (key gone)
-        local gim_calm = #(gim.queue or {}) == 0 and next(gim.absent or {}) == nil
-            and not (ext.settled and not ext.settled()) and not (ext.player_busy and ext.player_busy())
-        if cfg.gimmick_sync and gim.resend and gim_calm then ng = gim.resend(from, c.gim_ids or {}) end
+        -- (mod48) one not loaded here only holds back itself: a single one that never loads stopped the
+        -- repair of all the others for the whole chapter
+        local gim_ids = {}
+        for _, id in ipairs(c.gim_ids or {}) do
+            if not (gim.absent or {})[id] then gim_ids[#gim_ids + 1] = id end
+        end
+        local gim_calm = #(gim.queue or {}) == 0
+            and not (ext.settled and not ext.settled()) and not ext.own_busy(180) -- (mod46)
+        if cfg.gimmick_sync and gim.resend and gim_calm then ng = gim.resend(from, gim_ids) end
         -- (mod34) enemies dead here and alive there: the guest's copy is killed (the host's world is the
         -- one that counts). A zombie the guest still saw and fought after the host's game had it dead.
         local dead_ids = {}
@@ -9645,10 +9844,56 @@ local function make_save()
     local ok = pcall(flow.call, flow, "requestAutoSave", args)
     if ok then
         saves.stats.made = saves.stats.made + 1
-        say("saved with the host (autosave)")
+        local st = session.status
+        say(st and st.is_host and "safety autosave asked for" or "saved with the host (autosave)")
     end
     return ok
 end
+
+-- (mod48) The host's safety save: 10 minutes of co-op without any save, an autosave (an Auto slot, never a
+-- manual one). The game's own were far apart: 2026-12-21 was played to 18:54 and the last one was 18:35.
+-- Only when all is well for 20 s: nobody down, in a scene, locked or grabbed, no story step waiting, the
+-- partner here, and no lock undone in the last 5 minutes: a stuck moment must not be what's saved.
+local safety = { last = nil, calm = nil }
+saves.safety_ok = function(t_now)
+    local st = session.status
+    if not cfg.host_autosave or not (st and st.is_host) or loopback or not world_shared() then return false end
+    if me.down or me.dead or me.grabbed or not can_save_now() or not (ext.settled and ext.settled()) then return false end
+    if ext.player_busy() or #story.wait > 0 or saves.wait_slot ~= nil then return false end
+    if t_now - (ext.unlock_t or -1000) < 300 or t_now - (ext.stuck_t or -1000) < 600 then return false end
+    if t_now - (ext.cut_last or -1000) < 20 then return false end
+    if ext.charsel and ext.charsel.is_swapped and ext.charsel.is_swapped() then return false end
+    local hp = me.pc:call("get_HitPoint")
+    local cur, max = hp and hp:call("get_CurrentHitPoint") or 0, hp and hp:call("get_CurrentMaximumHitPoint") or 0
+    if max > 0 and cur < max * 0.3 then return false end
+    local n = 0
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID then
+            if p.chapter ~= me.chapter or t_now - (p.last or 0) > 2 or (p.flags or 0) & FLAG_CUTSCENE ~= 0 then return false end
+            n = n + 1
+        end
+    end
+    return n > 0
+end
+saves.safety_tick = function(t_now)
+    if t_now < (safety.next or 0) then return end
+    safety.next = t_now + 1
+    if safety.last == nil or safety.loaded ~= me.loaded_at then safety.last, safety.loaded = t_now, me.loaded_at end
+    if t_now - safety.last < 600 then return end
+    local ok, good = pcall(saves.safety_ok, t_now)
+    if not (ok and good) then
+        if not ok and not safety.logged then safety.logged = true say("safety autosave off: %s", tostring(good)) end
+        safety.calm = nil
+        return
+    end
+    safety.calm = safety.calm or t_now
+    if t_now - safety.calm < 20 then return end
+    safety.last, safety.calm = t_now - 480, nil -- again in 2 minutes if it doesn't come out
+    ext.later(function()
+        if make_save() then saves.own_until = 0 end -- the partner gets the world of this save too
+    end)
+end
+saves.safety_saved = function(t_now) safety.last = t_now end
 
 ext.saves_ctrl = function(from, kind, data)
     local st_net = session.status
@@ -9664,6 +9909,7 @@ ext.saves_ctrl = function(from, kind, data)
 end
 
 saves.late = function(t_now)
+    saves.safety_tick(t_now)
     -- the lobby owner: did our game just save into a game slot?
     if t_now >= saves.serial_t then
         saves.serial_t = t_now + 1
@@ -9679,6 +9925,7 @@ saves.late = function(t_now)
             local slot = slot_of_serial(w.serial)
             if slot ~= nil or t_now > w.till then saves.wait_slot = nil end
             local st_net = session.status
+            if slot ~= nil and slot >= 0 then saves.safety_saved(t_now) end
             if slot ~= nil and slot >= 0 and world_shared() and st_net and st_net.is_host and t_now >= saves.own_until then
                 send_ctrl(string.pack("<Bs1", MSG.SAVE, me.chapter))
                 saves.stats.sent = saves.stats.sent + 1
@@ -10166,7 +10413,9 @@ local function sync_members(st, t_now)
     -- chapter again (story forward only, gimmicks, box, dead enemies, who runs which enemy)
     if st.is_host then
         for id, p in pairs(peers) do
-            if p.gap_back and id ~= LOOPBACK_ID then
+            if p.gap_back and id ~= LOOPBACK_ID and now() - ((story.full_sync_t or {})[id] or -100) < 5 then
+                p.gap_back = nil -- (mod46) back from the load screen: just sent (it went out twice, 1434 gimmicks each)
+            elseif p.gap_back and id ~= LOOPBACK_ID then
                 p.gap_back = nil
                 if ext.on_peer_left then pcall(ext.on_peer_left, id) end
                 foes.next_full_owners = 0
@@ -12518,14 +12767,17 @@ re.on_draw_ui(function()
             local shown = 0
             for i = #list, 1, -1 do
                 local e = list[i]
-                if e.chapter == me.chapter then
+                -- (mod46) one from an earlier run may come after the loaded save: played, it breaks the story
+                if e.chapter == me.chapter and (e.run == ext.cut.RUN or ext.cut.show_old) then
                     shown = shown + 1
                     if imgui.button("Play##cut" .. i) then ext.later(function() ext.cut_play_saved(e) end) end
                     imgui.same_line()
                     imgui.text(string.format("%s  %s  (seen by %s)", tostring(e.t), tostring(e.label), tostring(e.who)))
                 end
             end
-            if shown == 0 then imgui.text("None recorded in this chapter yet.") end
+            if shown == 0 then imgui.text("None recorded in this chapter since you started the game.") end
+            local ch, v = imgui.checkbox("Show scenes from earlier sessions (one that comes later in the story breaks it)", ext.cut.show_old == true)
+            if ch then ext.cut.show_old = v end
             imgui.tree_pop()
         end
         imgui.same_line()
@@ -12745,6 +12997,7 @@ re.on_draw_ui(function()
     c, v = imgui.checkbox("Join as a co-op playthrough from the main menu (guest; your saves untouched)", cfg.fresh_join); if c then cfg.fresh_join, changed = v, true end
     c, v = imgui.checkbox("One item box for both players", cfg.box_sync); if c then cfg.box_sync, changed = v, true end
     c, v = imgui.checkbox("Save when the host saves (guest; an autosave)", cfg.save_with_host); if c then cfg.save_with_host, changed = v, true end
+    c, v = imgui.checkbox("Safety autosave every 10 minutes (host; an Auto slot)", cfg.host_autosave ~= false); if c then cfg.host_autosave, changed = v, true end
     c, v = imgui.checkbox("Go down instead of dying while your partner is with you", cfg.revive); if c then cfg.revive, changed = v, true end
     c, v = imgui.checkbox("Ammo, healing and materials: each player picks up their own", cfg.pickups_for_both); if c then cfg.pickups_for_both, changed = v, true end
     c, v = imgui.checkbox("Cutscenes: come to my partner and watch it together", cfg.cut_gather2 ~= false); if c then cfg.cut_gather2, changed = v, true end

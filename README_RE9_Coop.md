@@ -101,7 +101,23 @@
 >   - Un paso de historia que dio el juego del invitado y nunca llegó al del host ahora lo toma el host (solo hacia adelante, confirmado en dos chequeos). Antes solo se corregía al invitado: si una escena la hacía el compañero solo, la historia del host quedaba atrás y no se podía seguir. Se revisa a los 6 s de terminar una escena del invitado.
 >   - El log de diagnóstico ya no se llena con la misma línea repetida.
 > - **Pantalla negra tras una cinemática / Black screen after a cutscene (mod45):** si la pantalla sigue negra 5 s después de terminar una escena, se aclara sola (antes solo tras saltarla, cambiar de capítulo o de vista). Botón "Fix black screen" en el menú del mod (Insert). Los pasos de historia del compañero esperan si uno de ellos acaba de empezar una escena.
-> - **Versión:** `0.17.2-mod45`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Trabados sin poder avanzar / Stuck, nobody can go on (mod46, mod47):**
+>   - Si el host reinicia y carga una partida desde el menú principal, el juego del invitado vuelve al menú y entra de nuevo en el mundo del host. Antes le mandaba su propia historia (trabada) y rompía también la partida recién cargada.
+>   - Una escena del compañero que falta ver ya no espera a que se liberen los controles cuando es esa misma escena la que los bloquea; si quedó lejos, te lleva hasta ella.
+>   - "Play a cutscene again" no deja lanzar dos escenas juntas (espera 10 s).
+>   - El log de diagnóstico anota escenas y bloqueos de controles, y el de la partida anterior queda en `re9coop_debug.prev.log`.
+>   - Controles bloqueados por la historia: a los 5 s se compara la historia con la del compañero y se toman los pasos que faltan (antes ese mismo bloqueo frenaba la corrección). Si se vuelven a trabar 3 veces en 5 min, un cartel dice cómo salir.
+>   - Una escena que no termina en un juego y en el otro sí (45 s de más) se salta sola, si el juego permite saltarla.
+>   - Puertas sin ID propio (`00000000`): compartían el mismo ID y una podía mover a otra. Ahora se reconocen por su posición (mod48).
+>   - Al entrar, el invitado ya no recibe el capítulo completo dos veces seguidas.
+>   - "Play a cutscene again" muestra solo las escenas de esta sesión (las de sesiones anteriores, con una casilla).
+> - **Si falta algo, se sigue / Missing things no longer block (mod48):**
+>   - Un mecanismo que no está cargado en un juego ya no frena la corrección de todos los demás.
+>   - Si los controles se bloquean de nuevo tras liberarlos, el host toma los pasos de historia en los que el invitado va adelante.
+>   - Si una escena trabada no se puede saltar, los pasos pendientes del compañero entran igual.
+>   - Un arma del compañero cuyo modelo falta en tu juego se muestra con el modelo de una tuya.
+>   - Autoguardado de seguridad del host cada 10 min sin guardar, en un momento tranquilo (ranura Auto, nunca una manual; opción en el menú).
+> - **Versión:** `0.17.2-mod48`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
