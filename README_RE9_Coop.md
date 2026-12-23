@@ -144,7 +144,13 @@
 >   - La cola de cambios durante una carga pasa de 1024 a 16384 y avisa si se llena.
 >   - Botones rechazados con "the story is moving on": si pasaron 20 s, al apretar de nuevo funcionan.
 >   - La revisión de sincronización se pide otra vez cada 12 s (hasta 3 veces) si el compañero no contesta.
-> - **Versión:** `0.17.2-mod61`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **mod62:**
+>   - **La historia retrocedía en medio del jefe / Story going back mid-boss:** si el compañero iba adelante, los pasos intermedios que tu juego hacía tarde (1000 -> 850) hacían retroceder la misión en los dos juegos. Ahora no vuelve atrás.
+>   - **Jefe que desaparecía / Vanishing boss:** el mod tomaba cualquier guardado del jefe como "la historia lo retira" y se lo sacaba a los dos. Cerca tuyo ahora solo cuenta si hubo un paso de historia en los últimos 8 s; si no, un jefe que estaba por el compañero se mantiene.
+>   - **Cambio de capítulo / Chapter change:** el invitado espera 20 s (antes 5) a que su juego pase solo de capítulo antes de saltar, y 60 s si llegó antes que el host (antes lo devolvía al capítulo viejo).
+>   - **Inventario del personaje / Character's inventory:** al entrar a un capítulo nuevo con otro personaje ya no se le pone el inventario viejo guardado; queda el del mundo del host.
+>   - **Diagnóstico:** el log anota armas y objetos clave al llegar a un capítulo y cada uno que aparece o desaparece, y cada pedido de aparición de un jefe.
+> - **Versión:** `0.17.2-mod62`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

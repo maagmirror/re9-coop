@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod61" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod62" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -2790,7 +2790,10 @@ foes.story_place = function(pos)
     local okm, my = pcall(function() return me.go:call("get_Transform"):call("get_Position") end)
     if not okm or my == nil or pos == nil then return false end
     local d = (pos - my):length()
-    if d < 40 then return true end
+    -- (mod62) near us it's the story only right after a story step (every real one came within 5 s of one). Without it
+    -- the game's own area rules did it, and the boss was taken from both players (cp_B700, 2026-12-23 14:39:26, 160 s
+    -- after the last step)
+    if d < 40 then return now() - (ext.step_t or -100) < 8 end
     for _, p in pairs(foes.chapter_peers) do
         local s = p.snaps and #p.snaps > 0 and p.snaps[#p.snaps]
         if s then d = math.min(d, (pos - s.pos):length()) end
@@ -2802,7 +2805,8 @@ end
 foes.story_boss = function(id, e)
     if not foes.bosses[e.kind or ""] or foes.dead[id] or foes.peer_dead[id] then return false end
     local f = foes.forced[id]
-    return f == nil or (now() - f > 30 and not foes.refused[id])
+    -- (mod62) refused early on, it still goes when a story step has just asked for it
+    return f == nil or (now() - f > 30 and (not foes.refused[id] or now() - (ext.step_t or -100) < 8))
 end
 foes.story_away = function(id, e)
     foes.away[id], foes.away_gone[id], foes.up[id] = now(), nil, nil
@@ -3257,6 +3261,20 @@ local function guard_suspend(args)
         end
     end
     if foes.scene_hold() or foes.away[foes.ctl_owner[sdk.to_int64(args[2])] or ""] then return end
+    -- (mod62) a boss that's here because the partner's game had it, now ours, alive and by our player: our game's area
+    -- rules don't take it away. A story step or a scene does.
+    if be and foes.bosses[be.kind or ""] and foes.forced[bid] and foes.owner[bid] == true and not foes.dead[bid]
+        and not foes.peer_dead[bid] and be.ctl and be.ctl:get_address() == sdk.to_int64(args[2])
+        and now() - (ext.step_t or -100) >= 8 and not ext.cutscene_near() then
+        local d = foes.dist_me(be)
+        if d and d < 40 then
+            if now() - (be.kept_t or -100) > 30 then
+                ext.dbg("enemy %s %s: kept up %.0f m from us (our game wanted it put away, no story step)", bid:sub(1, 8), be.kind, d)
+            end
+            be.kept_t = now()
+            return sdk.PreHookResult.SKIP_ORIGINAL
+        end
+    end
     local id = foes.ctl_owner[sdk.to_int64(args[2])]
     local st = id and foes.states[id]
     local grace = st and foes.big(st.kind) and 5.0 or 1.5
@@ -3515,6 +3533,10 @@ local function enemies_tick(t_now)
                     foes.forced[id] = t_now -- (mod58)
                     st.tries = (st.tries or 0) + 1
                     local ctl = spawn_control(e)
+                    if foes.bosses[e.kind or ""] and (st.tries <= 2 or st.tries % 20 == 0) then -- (mod62)
+                        ext.dbg("enemy %s %s: the partner has it, asked our game for it (try %d, %s)", id:sub(1, 8), e.kind,
+                            st.tries, ctl and "spawn control here" or "no spawn control: its area isn't loaded")
+                    end
                     if ctl then
                         local what = st.tries % 2 == 1 and "requestSpawn" or "requestResume"
                         foes.defer("ctl" .. id, id, e, function() if foes.owner[id] == false then ctl_request(ctl, what) end end) -- (mod44, mod55)
@@ -6078,7 +6100,7 @@ end
 -- itself (1 s for the host, whose game runs the story; 0.15 s for a guest); a step it has passed is dropped.
 -- paths: chapter -> flow -> step -> { to, auto, req }: how our game went on by itself, kept in a file. It fills
 -- in steps missing from a jump, and moves a flow on that stands still although all it had last time is there.
-local steps = { q = {}, cur = {}, at = {}, trace = {}, healed = {}, last_t = 0, cur_t = 0, FILE = "re9coop_story_paths.json" }
+local steps = { own = {}, q = {}, cur = {}, at = {}, trace = {}, healed = {}, last_t = 0, cur_t = 0, FILE = "re9coop_story_paths.json" }
 story.steps = steps
 steps.load = function()
     if steps.paths == nil then
@@ -6089,7 +6111,7 @@ steps.load = function()
 end
 steps.reset = function()
     steps.q, steps.cur, steps.at, steps.trace, steps.healed, steps.seen = {}, {}, {}, {}, {}, nil
-    steps.last_t, steps.cur_t, steps.passed = now(), 0, {}
+    steps.last_t, steps.cur_t, steps.passed, steps.own = now(), 0, {}, {}
 end
 -- (mod55) Our game takes, later, a step the partner's had taken and that was applied here: the flow had gone on,
 -- and it went back (2000 -> 1550, a frame after each step applied), was pushed on again, and so round and round,
@@ -6097,6 +6119,15 @@ end
 -- is a real change (a puzzle turned back). Returns where the flow stays, or nil.
 steps.late = function(hash, value)
     local p, cur = steps.passed and steps.passed[hash], steps.cur[hash]
+    -- (mod62) also the steps in between, which the partner's game jumped over or never sent: 1000 (theirs) -> 850
+    -- (ours, late) took the flow back in both games, in the middle of the boss (Chap4_1020, 2026-12-23). Past our
+    -- own game's last step and short of where the partner's took the flow: late.
+    local own = steps.own[hash]
+    if own and cur and own < value and value < cur then
+        steps.own[hash] = value
+        if p then p[value] = nil end
+        return cur
+    end
     if p == nil or not p[value] then return nil end
     p[value] = nil
     return cur and cur > value and cur or nil
@@ -6142,6 +6173,11 @@ steps.note = function(hash, value, natural)
             end
         end
     end
+    ext.step_t = t -- (mod62) see foes.story_away
+    -- (mod62) how far our own game has come by itself: from its own steps, or where the flow stood when the
+    -- partner's first step came (or took it back)
+    if natural or (a and value < a) then steps.own[hash] = value
+    elseif steps.own[hash] == nil then steps.own[hash] = a or 0 end
     if not natural then
         steps.passed = steps.passed or {}
         steps.passed[hash] = steps.passed[hash] or {}
@@ -6661,13 +6697,18 @@ story_late = function(t_now)
     -- follow the host into its chapter (never mid-newgame setup or right on arrival before the scene settles)
     local hp = host_peer()
     local f = story.follow
+    -- (mod62) the chapter we came from: a host still in it is behind us, not ahead
+    if me.chapter ~= "" and f.seen ~= me.chapter then f.prev, f.seen = f.seen, me.chapter end
     local fresh_starting = ext.fresh and ext.fresh.active and ext.fresh.phase == "starting"
     if cfg.follow_host and hp and hp.chapter ~= "" and me.chapter ~= "" and not same_chapter(hp.chapter, me.chapter)
         and not fresh_starting and t_now - (me.loaded_at or 0) >= 8
         and #hp.snaps > 0 and t_now - hp.last < 3 and not in_cutscene() then
         if f.target ~= hp.chapter then
-            f.target, f.at, f.tries = hp.chapter, t_now + 5, 0
-            say("the host is in %s: following in 5 s", hp.chapter)
+            -- (mod62) was 5 s: the jump cut off the chapter change our own game was making (its scene, and what the
+            -- character carries there), and a guest who got there first was pulled back into the old chapter
+            local wait = f.prev and same_chapter(f.prev, hp.chapter) and 60 or 20
+            f.target, f.at, f.tries = hp.chapter, t_now + wait, 0
+            say("the host is in %s: following in %d s if the game doesn't go by itself", hp.chapter, wait)
         elseif t_now >= f.at then
             -- the host's own scene first (the folder alone may hold several), then the folder's names
             local scene = hp.scene_chapter == hp.chapter and hp.scene or ""
@@ -9379,11 +9420,35 @@ ext.keys_ctrl = function(from, data)
     fresh.share.want_t = fresh.share.want_t or {}
     fresh.share.want_t[name] = now()
 end
+-- (mod62) the log: weapons and key items each character carries on arriving in a chapter, and each one that comes or goes
+ext.inv_log = function()
+    if me.go == nil or me.chapter == "" or (ext.settled and not ext.settled()) then return end
+    local cur = {}
+    for user, inv in pairs(hand_inventories()) do
+        for _, x in ipairs(box.read_box(inv)) do
+            local name = x.e:match("^[^|]*")
+            local cat = fresh.cat_of(name)
+            if cat == "Weapon" or cat == "KeyItem" then cur[user .. " " .. name] = true end
+        end
+    end
+    local old = ext.inv_seen
+    ext.inv_seen = { chapter = me.chapter, list = cur }
+    if old == nil or old.chapter ~= me.chapter then
+        local l = {}
+        for k in pairs(cur) do l[#l + 1] = k end
+        table.sort(l)
+        ext.dbg("carried on arriving (playing %s): %s", ext.hand_user(), #l > 0 and table.concat(l, ", ") or "no weapons or keys")
+        return
+    end
+    for k in pairs(cur) do if not old.list[k] then ext.dbg("carried: + %s", k) end end
+    for k in pairs(old.list) do if not cur[k] then ext.dbg("carried: - %s", k) end end
+end
 ext.keys_gui = function()
     local sh = fresh.share
     local t = now()
     if t < sh.next then return end
     sh.next = t + 1
+    if cfg.debug_log then pcall(ext.inv_log) end
     -- (mod43) the baseline goes while not shared: keys picked up alone were sent on coming back, into the
     -- partner's hands without the pickup (the scene never started)
     if me.go == nil or not world_shared() then sh.base = nil return end
@@ -9507,7 +9572,7 @@ local function store_kit(why)
     local sig = json.dump_string(kit)
     if sig == fresh.kit_sig and not why then return end
     fresh.kit_sig = sig
-    fs.write(kit_file(fresh.host), json.dump_string({ kit = kit, chapter = me.chapter, t = os.time() }))
+    fs.write(kit_file(fresh.host), json.dump_string({ kit = kit, chapter = me.chapter, user = ext.hand_user(), t = os.time() }))
     if why then say("your things in the co-op playthrough are kept (%s)", why) end
 end
 ext.fresh_store = store_kit
@@ -9532,6 +9597,8 @@ local function active_hand_user()
     return me.kind == "cp_A000" and "User01" or "User00"
 end
 
+ext.hand_user = active_hand_user
+
 local function load_kit(host, target_chapter)
     local ok, s = pcall(fs.read, kit_file(host))
     if not ok or s == nil or s == "" then return nil end
@@ -9543,6 +9610,13 @@ local function load_kit(host, target_chapter)
         end
         local tr, sr = chap_rank(target_chapter), chap_rank(d.chapter)
         if tr and sr and tr < sr then return nil end
+        -- (mod62) kept in another chapter with the other character: this one starts with what the chapter gives (the
+        -- host's world has it), not with what they had the last time they were played
+        local cur_u = active_hand_user()
+        if d.user and d.user ~= cur_u and (d.chapter:match("^(Chap%d+_%d%d)") or d.chapter) ~= (target_chapter:match("^(Chap%d+_%d%d)") or target_chapter) then
+            d.kit[cur_u] = nil
+            say("%s starts this chapter with the chapter's own things", cur_u)
+        end
     end
     return d.kit
 end
