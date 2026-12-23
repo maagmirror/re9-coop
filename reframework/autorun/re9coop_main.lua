@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod62" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod64" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -39,6 +39,7 @@ local cfg = {
     body_sounds = true,       -- partner's footsteps, clothes, breathing: the sounds of their body
     flash_power = 2000,       -- muzzle flash light (the game's own flashlight fill light is 100)
     flash_radius = 5.0,
+    torch_level = 0.5,        -- (mod63) the partner's flashlight as we see it, of its real brightness
     enemy_sync = true,        -- share the host's enemies
     npc_sync = true,          -- guests show the host's NPC companions (the host's game runs them)
     enemy_hz = 15,            -- enemy updates per second (host)
@@ -1028,6 +1029,22 @@ function Puppet:flash(t_now, muzzle)
     self.flash_until = t_now + 0.06
 end
 
+-- (mod63) How bright the partner's flashlight is drawn (of its real brightness), and whether it points at us: it
+-- blinded whoever it pointed at. axis: the light's axis; fwd: their body's front (tells which way along the axis the
+-- beam goes); from: the light; eye: our head.
+ext.torch_glare = function(axis, fwd, from, eye)
+    local level = math.max(0, math.min(1, tonumber(cfg.torch_level) or 0.5))
+    if eye == nil then return level, false end
+    local to = eye - from
+    local d = to:length()
+    if d < 0.01 then return level * 0.1, true end
+    local side = axis.x * fwd.x + axis.y * fwd.y + axis.z * fwd.z < 0 and -1 or 1
+    local dot = side * (axis.x * to.x + axis.y * to.y + axis.z * to.z) / d
+    -- full to the side (60 degrees off or more), a tenth straight at us; past 25 m it no longer matters
+    local at_us = math.max(0, math.min(1, (dot - 0.5) / 0.4)) * math.max(0, math.min(1, (25 - d) / 10))
+    return level * (1 - 0.9 * at_us), at_us > 0
+end
+
 -- The partner's flashlight, placed where theirs is relative to their body.
 function Puppet:update_flashlight(snap, pos, rot)
     local on = snap ~= nil and snap.light_pos ~= nil and self.visible
@@ -1046,14 +1063,27 @@ function Puppet:update_flashlight(snap, pos, rot)
     t:call("set_Position", pos + rot * snap.light_pos)
     t:call("set_Rotation", rot * snap.light_rot)
     local spot = self.torch.spot
+    -- (mod63) no lens flare at all (a white screen from the front), the visible beam only when it isn't at us
+    local okg, level, at_us = pcall(function()
+        local eye = me.go and me.go:call("get_Transform"):call("get_Position") + Vector3f.new(0, 1.5, 0) or nil
+        return ext.torch_glare(t:call("get_AxisZ"), rot * Vector3f.new(0, 0, 1), t:call("get_Position"), eye)
+    end)
+    if not okg then level, at_us = 0.3, true end
+    -- eased, so that it doesn't flicker as they look around
+    self.torch_level = (self.torch_level or level) + (level - (self.torch_level or level)) * 0.2
+    local shaft = not at_us and level > 0
     if spot then
-        spot:call("set_Intensity", snap.light_intensity + 0.0)
+        spot:call("set_Intensity", snap.light_intensity * self.torch_level + 0.0)
         spot:call("set_Cone", snap.light_cone + 0.0)
         spot:call("set_Spread", snap.light_spread + 0.0)
     end
     if not self.torch_on then
-        rig_enable(self.torch, true, true, true)
-        self.torch_on = true
+        rig_enable(self.torch, true, false, false) -- (mod63) nor its fill light: it lit us up close
+        self.torch_on, self.torch_shaft = true, false
+    end
+    if self.torch.shaft and self.torch_shaft ~= shaft then
+        self.torch_shaft = shaft
+        pcall(self.torch.shaft.call, self.torch.shaft, "set_Enabled", shaft)
     end
 end
 
@@ -6489,15 +6519,96 @@ story.jump = function(name) return jump_to_chapter(name) end
 -- Our scene goes to the partner every 2 s (from the session tick: also with no player of ours). A host
 -- in a scene with no player (the ending's Chap5_05, ClearGame) sends no poses, so the chapter follow
 -- above never sees it: the guest goes by the host's scene (also when the guest has no player itself).
+-- (mod63) Our flashlight. The player's light object may come after the player: looked for again, or the partner never
+-- sees our light and nothing below works.
+ext.torch_unit = function()
+    if me.go == nil then return nil end
+    if me.flashlight == nil then
+        pcall(function()
+            local c = me.go:call("get_Transform"):call("get_Child")
+            while c do
+                local cgo = c:call("get_GameObject")
+                if cgo and cgo:call("get_Name") == "PlayerFlashLightController" then
+                    me.flashlight = cgo:call("getComponent(System.Type)", TYPE_FLASHLIGHT)
+                    break
+                end
+                c = c:call("get_Next")
+            end
+        end)
+    end
+    local ok, bb = pcall(function() return me.flashlight and me.flashlight:get_field("_OwnerLightBlackboardUnit") end)
+    return ok and bb or nil
+end
+-- can the player switch it on? (has it, controls it, nothing of the story holds the switch)
+ext.torch_free = function(bb)
+    local ok, v = pcall(function()
+        return bb:call("get_HasFlashLight") and bb:call("get_IsSelfControlFlashLight")
+            and not bb:call("get_DisableSelfControlFlashLightByExternal") and not bb:call("get_IsDisableFlashLightSwitching")
+    end)
+    return ok and v == true
+end
+ext.torch_state = function(bb)
+    local l = {}
+    for _, n in ipairs({ "HasFlashLight", "IsSelfControlFlashLight", "DisableSelfControlFlashLightByExternal",
+        "IsDisableFlashLightSwitching", "IsFlashLightControlBlocked", "UseFlashLight", "HasLighter" }) do
+        local ok, v = pcall(bb.call, bb, "get_" .. n)
+        l[#l + 1] = n .. "=" .. (ok and tostring(v) or "?")
+    end
+    local okl, on = pcall(function() return me.flashlight:get_field("_IsLighting") end)
+    l[#l + 1] = "lit=" .. (okl and tostring(on) or "?")
+    return table.concat(l, " ")
+end
+-- in the game's GUI update
+ext.torch_fix = function(why)
+    local bb = ext.torch_unit()
+    if bb == nil then say("flashlight: this character has no light object") return end
+    local before = ext.torch_state(bb)
+    pcall(bb.call, bb, "set_HasFlashLight", true)
+    pcall(bb.call, bb, "set_IsSelfControlFlashLight", true)
+    pcall(bb.call, bb, "set_DisableSelfControlFlashLightByExternal", false)
+    pcall(bb.call, bb, "set_IsDisableFlashLightSwitching", false)
+    ext.dbg("flashlight (%s): %s -> %s", why, before, ext.torch_state(bb))
+    say("flashlight: its switch is free again (%s)", why)
+end
+-- A partner of the same character right by us can use theirs and we can't, for 6 s: a story step that hands it out or
+-- lets go of the switch didn't run here. Host and guest alike (only a guest without one was helped before).
+ext.torch_tick = function(t, bb, free)
+    local s = bb and ext.torch_state(bb) or "no light object"
+    if s ~= ext.torch_said then
+        ext.torch_said = s
+        ext.dbg("flashlight: %s", s)
+    end
+    local near = false
+    if bb and not free and not in_cutscene() and not me.down and not me.dead and (ext.settled == nil or ext.settled()) then
+        for pid, p in pairs(peers) do
+            local last = p.snaps and p.snaps[#p.snaps]
+            if pid ~= LOOPBACK_ID and last and (p.light_bits or 0) & 4 ~= 0 and p.chapter == me.chapter
+                and t - (p.last or 0) < 3 and p.appear and p.appear.kind == me.kind then
+                local ok, d = pcall(function() return (last.pos - me.go:call("get_Transform"):call("get_Position")):length() end)
+                if ok and d < 25 then near = true end
+            end
+        end
+    end
+    if not near then ext.torch_since = nil return end
+    ext.torch_since = ext.torch_since or t
+    if t - ext.torch_since >= 6 and t >= (ext.torch_next or 0) then
+        ext.torch_next, ext.torch_since = t + 30, nil
+        ext.later(function() ext.torch_fix("your partner can use theirs") end)
+    end
+end
+
 story.scene_tick = function(t_now)
     if t_now < (story.scene_t or 0) then return end
     story.scene_t = t_now + 2
+    local tbb = ext.torch_unit()
+    local tfree = tbb ~= nil and ext.torch_free(tbb)
+    pcall(ext.torch_tick, t_now, tbb, tfree)
     local mine = story.scene_name()
-    -- with it whether we have the flashlight and the lighter (1, 2)
+    -- with it whether we have the flashlight and the lighter (1, 2), and can switch it on (4, mod63)
     local okb, bits = pcall(function()
         local bb = me.flashlight and me.flashlight:get_field("_OwnerLightBlackboardUnit")
         if bb == nil then return 0 end
-        return (bb:call("get_HasFlashLight") and 1 or 0) | (bb:call("get_HasLighter") and 2 or 0)
+        return (bb:call("get_HasFlashLight") and 1 or 0) | (bb:call("get_HasLighter") and 2 or 0) | (tfree and 4 or 0)
     end)
     send_ctrl(string.pack("<Bs1s1B", MSG.SCENE, me.chapter, mine, okb and bits or 0))
     local hp = host_peer()
@@ -6506,7 +6617,7 @@ story.scene_tick = function(t_now)
     -- it: so do we (once each time ours is missing). The same for Grace's lighter.
     local ok_f, fr = pcall(function() return ext.fresh end)
     if hp and hp.light_bits and ok_f and fr and fr.active and me.flashlight and okb then
-        local want = hp.light_bits & ~bits
+        local want = hp.light_bits & ~bits & 3
         if want ~= 0 then
             ext.later(function()
                 local bb = me.flashlight and me.flashlight:get_field("_OwnerLightBlackboardUnit")
@@ -9322,6 +9433,20 @@ local function apply_kit(kit)
     return n
 end
 
+-- (mod64) The log: the game's own story actions that hand out or take things and lights, as they run here. With them it
+-- shows which of the two games ran one and which didn't. Only watched, nothing is changed.
+for _, n in ipairs({ "AddItemAction", "RemoveItemAction", "AddSpecialWeaponAction", "TryTakeOverItemAction", "InventoryBackupAction",
+    "InventoryMoveAction", "PlayerEquipAction", "PlayerLightUseRequestAction", "FlashLightSwitchAction", "SwitchPlayerAction" }) do
+    pcall(function()
+        local td = sdk.find_type_definition("app.LevelFlowBehaviorTreeAction_FSM_" .. n)
+        for _, m in ipairs(td and td:get_methods() or {}) do -- its own only: the base's would be every action there is
+            if m:get_name() == "start" and not m:is_static() then
+                sdk.hook(m, function() pcall(ext.dbg, "story action: %s", n) end, nil)
+            end
+        end
+    end)
+end
+
 -- A key item the game gives a second time: our things came back from the last co-op session (which
 -- held, say, Grace's photo), and the host's story then got to where the game hands that item out
 -- again. The guest got one more copy each time (5 photos in the hands after 5 new starts with the
@@ -9415,13 +9540,44 @@ end
 fresh.share = { base = nil, chapter = "", got = {}, want = {}, next = 0 }
 ext.keys_ctrl = function(from, data)
     local _, chapter, name = string.unpack("<Bs1s1", data)
-    if chapter ~= me.chapter or not world_shared() then return end
+    ext.dbg("story item: the partner's story gave %s in %s", name, chapter)
+    -- (mod64) kept for 10 minutes when we aren't in that chapter yet, or are loading: it was dropped, and what a
+    -- chapter hands out at its start never came to the one who loaded slower
     fresh.share.want[name] = from
     fresh.share.want_t = fresh.share.want_t or {}
-    fresh.share.want_t[name] = now()
+    fresh.share.want_ch = fresh.share.want_ch or {}
+    fresh.share.want_t[name], fresh.share.want_ch[name] = now(), chapter
+end
+-- (mod64) Weapons our character had at the end of the last chapter and has neither in hand nor in the item box now. 30 s
+-- for the game to give them back; then those the partner's same character still carries come from them: the
+-- game didn't take them away, they got lost here on the way.
+ext.lost_weapons = function(old, cur, user)
+    local names, n, boxed = {}, 0, fresh.names_in(nil, true)
+    for k in pairs(old) do
+        local u, name = k:match("^(%S+) (.+)$")
+        if u == user and not cur[k] and not boxed[name] and fresh.cat_of(name) == "Weapon" then names[name], n = true, n + 1 end
+    end
+    if n == 0 then return nil end
+    ext.dbg("%d weapon(s) of %s didn't come along into %s", n, user, me.chapter)
+    return { names = names, user = user, t = now() }
+end
+ext.lost_tick = function(t)
+    local l = ext.lost
+    if l == nil or t - l.t < 30 then return end
+    if t - l.t > 600 then ext.lost = nil return end
+    if me.go == nil or not world_shared() or ext.hand_user() ~= l.user then return end
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID and p.chapter == me.chapter and t - (p.last or 0) < 3 and p.appear and p.appear.kind == me.kind then
+            ext.lost = nil
+            ext.arms_t, ext.arms_only = t, l
+            send_ctrl(string.pack("<Bs2", MSG.ARMS, "?"), pid)
+            return
+        end
+    end
 end
 -- (mod62) the log: weapons and key items each character carries on arriving in a chapter, and each one that comes or goes
 ext.inv_log = function()
+    if fresh.title then ext.inv_seen, ext.lost = nil, nil end -- another save may be loaded from there
     if me.go == nil or me.chapter == "" or (ext.settled and not ext.settled()) then return end
     local cur = {}
     for user, inv in pairs(hand_inventories()) do
@@ -9438,6 +9594,7 @@ ext.inv_log = function()
         for k in pairs(cur) do l[#l + 1] = k end
         table.sort(l)
         ext.dbg("carried on arriving (playing %s): %s", ext.hand_user(), #l > 0 and table.concat(l, ", ") or "no weapons or keys")
+        ext.lost = old and ext.lost_weapons(old.list, cur, ext.hand_user()) or nil
         return
     end
     for k in pairs(cur) do if not old.list[k] then ext.dbg("carried: + %s", k) end end
@@ -9448,14 +9605,17 @@ ext.keys_gui = function()
     local t = now()
     if t < sh.next then return end
     sh.next = t + 1
-    if cfg.debug_log then pcall(ext.inv_log) end
+    pcall(ext.inv_log)
+    pcall(ext.lost_tick, t)
     -- (mod43) the baseline goes while not shared: keys picked up alone were sent on coming back, into the
     -- partner's hands without the pickup (the scene never started)
     if me.go == nil or not world_shared() then sh.base = nil return end
-    if sh.chapter ~= me.chapter then sh.chapter, sh.base, sh.want = me.chapter, nil, {} end
+    if sh.chapter ~= me.chapter then sh.chapter, sh.base = me.chapter, nil end -- (mod64: the ones to come stay)
     -- (mod39) and after a load (keys back from a reload) or once our kit is restored: those keys aren't
     -- new, and sent they put a key in the partner's hands without its pickup (scene never started)
     if sh.loaded ~= me.loaded_at or sh.kit_t ~= fresh.kit_applied_t then
+        -- (mod64) a real load: what we got before it may be gone with the old world, it can come again
+        if sh.loaded ~= me.loaded_at and not me.redetect_same then sh.got = {} end
         sh.loaded, sh.kit_t, sh.base = me.loaded_at, fresh.kit_applied_t, nil
     end
     if ext.settled and not ext.settled() then return end
@@ -9470,9 +9630,15 @@ ext.keys_gui = function()
     -- what a partner's story gave: ours too, once (a key we already hold or had is left alone)
     for name, from in pairs(sh.want) do
       local weapon = fresh.cat_of(name) == "Weapon"
+      local age, ch = t - ((sh.want_t or {})[name] or 0), (sh.want_ch or {})[name]
+      if ch and ch ~= me.chapter then -- (mod64) not there yet
+        if age > 600 then sh.want[name] = nil end
+      elseif t < ((sh.retry or {})[name] or 0) then
+        -- (mod64) no room a moment ago
+      else
       -- (mod58) a weapon waits 15 s: our own story may be about to give it (two of it otherwise)
-      if not weapon or cur[name] or t - ((sh.want_t or {})[name] or 0) > 15 then
-        sh.want[name] = nil
+      if not weapon or cur[name] or age > 15 then
+        local done = true
         local pk = peers[from] and peers[from].appear and peers[from].appear.kind
         if cur[name] == nil and not sh.got[name] and not (weapon and (pk ~= me.kind or fresh.names_in(nil, true)[name])) then
             local ok_i, inv = pcall(function()
@@ -9483,8 +9649,18 @@ ext.keys_gui = function()
                 if weapon then pcall(ext.sync_weapons) end
                 local p = peers[from]
                 say("%s's story gave you %s too", p and p.name or "your partner", name)
+            else -- (mod64) no room: it was lost for good. Tried again every 5 s.
+                done = false
+                sh.retry = sh.retry or {}
+                if sh.retry[name] == nil then say("no room for %s, which the story gives you: free some space in your bag", name) end
+                sh.retry[name] = t + 5
             end
         end
+        if done then
+            sh.want[name] = nil
+            if sh.retry then sh.retry[name] = nil end
+        end
+      end
       end
     end
     -- (mod13) a key item picked up goes to the partner too (it was only the story's): one player picked it
@@ -9521,9 +9697,16 @@ end
 -- neither in our hands nor in the item box are added.
 ext.arms_ask = function()
     if me.go == nil or not world_shared() then say("weapons: your partner has to be in your chapter") return end
-    ext.arms_t = now()
+    ext.arms_t, ext.arms_only = now(), nil
     send_ctrl(string.pack("<Bs2", MSG.ARMS, "?"))
     say("weapons: asked your partner")
+    -- (mod64) the flashlight as well, when their same character has it
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID and (p.light_bits or 0) & 1 ~= 0 and p.appear and p.appear.kind == me.kind then
+            ext.later(function() ext.torch_fix("your partner has it") end)
+            break
+        end
+    end
 end
 ext.arms_ctrl = function(from, data)
     local _, s = string.unpack("<Bs2", data)
@@ -9535,6 +9718,7 @@ ext.arms_ctrl = function(from, data)
                 for _, x in ipairs(box.read_box(inv)) do
                     if fresh.cat_of(x.e:match("^[^|]*")) == "Weapon" then t[#t + 1] = user .. "=" .. x.e end
                 end
+                t[#t + 1] = user .. "=#level|" .. tostring(inv:call("get_Level") or 0) -- (mod64) the bag's size
             end
             send_ctrl(string.pack("<Bs2", MSG.ARMS, "!" .. table.concat(t, ";")), from)
             return
@@ -9542,9 +9726,18 @@ ext.arms_ctrl = function(from, data)
         if ext.arms_t == nil or now() - ext.arms_t > 20 then return end -- never one we didn't ask for
         ext.arms_t = nil
         local invs, n = hand_inventories(), 0
+        local only = ext.arms_only -- (mod64) see ext.lost_tick
+        ext.arms_only = nil
+        for user, lv in s:sub(2):gmatch("([^;=]+)=#level|(%d+)") do -- first: there must be room for the rest
+            local inv, want = invs[user], tonumber(lv)
+            local have = inv and inv:call("get_Level")
+            if not only and type(have) == "number" and want > have and pcall(inv.call, inv, "setLevel", want) then
+                say("your bag is as big as your partner's now")
+            end
+        end
         for user, e in s:sub(2):gmatch("([^;=]+)=([^;]+)") do
             local inv, name = invs[user], e:match("^[^|]*")
-            if inv and fresh.cat_of(name) == "Weapon" and not fresh.names_in(inv, true)[name] then
+            if inv and (only == nil or (only.user == user and only.names[name])) and fresh.cat_of(name) == "Weapon" and not fresh.names_in(inv, true)[name] then
                 if box.add_entry(inv, e) then
                     n = n + 1
                     say("weapons: %s added", name)
@@ -14559,6 +14752,8 @@ local function draw_fixes(st)
     hint("I can't move, but the menu opens.")
     if big("Fix black screen") and ext.black_fix and not wait() then ext.black_fix() end -- (mod45)
     hint("I hear the game but see nothing.")
+    if me.go and big("My flashlight doesn't turn on") then ext.later(function() ext.torch_fix("by hand") end) end -- (mod63)
+    hint("Press it, then switch the flashlight on as usual.")
     if st.state == "in_lobby" then
         if ext.story_force and st.is_host then
             if big("Mission stuck: move it on one step (host)") and not wait() then ext.story_force() end -- (mod54)
@@ -14570,7 +14765,7 @@ local function draw_fixes(st)
         end
         hint("My partner is further on, or a scene didn't play for me.")
         if ext.arms_ask and me.go then
-            if big("I'm missing weapons: give me the ones my partner has") then ext.arms_ask() end -- (mod58)
+            if big("I'm missing things: weapons, flashlight, bag size (from my partner)") then ext.arms_ask() end -- (mod58)
         end
     end
     imgui.spacing()
@@ -14653,6 +14848,10 @@ local function draw_options()
         option("Name tags", "nametags")
         option("Partner HUD card (top-right)", "partner_hud")
         option("Show your partner on the map and at the screen edge", "partner_marker")
+        do -- (mod63)
+            local c, v = imgui.slider_float("Partner's flashlight brightness (only on your screen)", cfg.torch_level, 0.0, 1.0)
+            if c then cfg.torch_level = v save_cfg() end
+        end
         option("Partner's muzzle flash and gun sounds", "shot_fx", function(v) if v then ext.gunfx.again() end end)
         option("Partner's bullets: a short line to where they land", "shot_trail")
         option("Partner's footsteps and body sounds", "body_sounds")

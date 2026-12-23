@@ -150,7 +150,16 @@
 >   - **Cambio de capítulo / Chapter change:** el invitado espera 20 s (antes 5) a que su juego pase solo de capítulo antes de saltar, y 60 s si llegó antes que el host (antes lo devolvía al capítulo viejo).
 >   - **Inventario del personaje / Character's inventory:** al entrar a un capítulo nuevo con otro personaje ya no se le pone el inventario viejo guardado; queda el del mundo del host.
 >   - **Diagnóstico:** el log anota armas y objetos clave al llegar a un capítulo y cada uno que aparece o desaparece, y cada pedido de aparición de un jefe.
-> - **Versión:** `0.17.2-mod62`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Linterna / Flashlight (mod63):**
+>   - **Encandilaba / Blinding:** la linterna del compañero se dibuja sin destello de lente ni luz de relleno, a la mitad de brillo (ajustable en Options) y mucho más baja cuando te apunta.
+>   - **No prendía / Wouldn't turn on:** si tu compañero, con el mismo personaje y a tu lado, puede usar la suya y vos no, a los 6 s se destraba la tuya (también al host). Botón "My flashlight doesn't turn on" en la página Fix.
+> - **Cosas que da la historia / What the story gives (mod64):**
+>   - Un arma u objeto clave que la historia le dio a tu compañero mientras vos cargabas el capítulo, o sin lugar en el bolso, se perdía. Ahora espera (10 min) y entra cuando se puede.
+>   - Tras cargar una partida, el mod creía que ya te lo había dado y no lo repetía. Corregido.
+>   - Armas que se pierden al cambiar de capítulo: a los 30 s vuelven solas si el mismo personaje de tu compañero las conserva.
+>   - El botón de armas ahora trae también linterna y tamaño del bolso.
+>   - El log anota las acciones de la historia que dan o sacan objetos y luz.
+> - **Versión:** `0.17.2-mod64`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
