@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod64" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod65" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -1032,7 +1032,7 @@ end
 -- (mod63) How bright the partner's flashlight is drawn (of its real brightness), and whether it points at us: it
 -- blinded whoever it pointed at. axis: the light's axis; fwd: their body's front (tells which way along the axis the
 -- beam goes); from: the light; eye: our head.
-ext.torch_glare = function(axis, fwd, from, eye)
+Puppet.torch_glare = function(axis, fwd, from, eye)
     local level = math.max(0, math.min(1, tonumber(cfg.torch_level) or 0.5))
     if eye == nil then return level, false end
     local to = eye - from
@@ -1066,7 +1066,7 @@ function Puppet:update_flashlight(snap, pos, rot)
     -- (mod63) no lens flare at all (a white screen from the front), the visible beam only when it isn't at us
     local okg, level, at_us = pcall(function()
         local eye = me.go and me.go:call("get_Transform"):call("get_Position") + Vector3f.new(0, 1.5, 0) or nil
-        return ext.torch_glare(t:call("get_AxisZ"), rot * Vector3f.new(0, 0, 1), t:call("get_Position"), eye)
+        return Puppet.torch_glare(t:call("get_AxisZ"), rot * Vector3f.new(0, 0, 1), t:call("get_Position"), eye)
     end)
     if not okg then level, at_us = 0.3, true end
     -- eased, so that it doesn't flicker as they look around

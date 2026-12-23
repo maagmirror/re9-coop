@@ -159,7 +159,8 @@
 >   - Armas que se pierden al cambiar de capítulo: a los 30 s vuelven solas si el mismo personaje de tu compañero las conserva.
 >   - El botón de armas ahora trae también linterna y tamaño del bolso.
 >   - El log anota las acciones de la historia que dan o sacan objetos y luz.
-> - **Versión:** `0.17.2-mod64`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **mod65:** corregido un error de mod63 que impedía cargar el script al abrir el juego (`attempt to index a nil value (global 'ext')`).
+> - **Versión:** `0.17.2-mod65`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
