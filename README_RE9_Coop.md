@@ -128,7 +128,23 @@
 > - **Pantalla negra antes del jefe / Black screen before the boss (mod55):** desde que la historia pide una escena, el mod suelta del todo a enemigos y NPC. Si a los 10 s no arrancó, suelta a quien tiene agarrado a tu jugador; a los 20 s devuelve pantalla y controles y te lleva con tu compañero.
 > - **Enemigos que no se ven y pegan / Unseen enemies that hit (mod55):** una copia escondida queda dormida y no puede pegar ni agarrar.
 > - **Entrar más fácil / Easier joining (mod56):** el invitado, parado en el menú principal, entra solo a la partida de un amigo con el que ya jugó (no si apretó Leave o si fue host la última vez). El host vuelve a abrir sesión al cargar partida si hosteó en las últimas 24 h. Si falla la conexión, reintenta 1 minuto. El amigo sale primero en el menú Co-op. Con tu propia partida cargada: mantener F9. Las dos cosas automáticas se apagan en el panel.
-> - **Versión:** `0.17.2-mod56`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **Disparos del compañero / Partner's shots (mod57):** fogonazo en la boca del arma, sonido buscado por ID de arma (antes por modelo: un skin u otra arma quedaban mudos; si no llevás esa arma suena la tuya más parecida), una línea corta hasta donde pega la bala y el impacto dibujado por el juego, sin daño. Granadas y botellas no están incluidas.
+> - **mod58:**
+>   - **Sonido real del arma del compañero:** cada juego avisa qué armas lleva y el otro las precarga (invisibles y apagadas, solo su sonido). Un arma propia parecida solo se usa si esa arma no se puede cargar. Si el juego se cierra justo al cargar una, la próxima vez esa carga queda apagada.
+>   - **Jefes que la historia guarda:** si la historia del host retira a un jefe que está cerca, se retira en los dos juegos. Antes el mod se lo pasaba al invitado y lo mantenía en pie.
+>   - **Armas que faltaban:** un arma que la historia le da a uno le llega también al otro (mismo personaje) a los 15 s si no la tiene. Al entrar con el inventario guardado ya no se pierden las armas y llaves del mundo del host. Las levantadas del piso siguen siendo una por jugador.
+>   - **Botón nuevo** en el menú del mod: "I'm missing weapons: give me the ones my partner has".
+> - **mod59 (revisión a fondo de mod58):**
+>   - **Jefes:** también cuenta como "la historia lo guarda" si primero lo manda lejos (más de 150 m de todos) o si desaparece por otra vía. Al invitado se le repite el aviso cada 4 s, y el tiempo de cinemática no cuenta.
+>   - **Sonido de armas:** si cargar un arma cierra el juego, queda apagada solo esa. Si el arma no tiene ese sonido, suena una parecida en vez de nada.
+>   - **Armas compradas** no se le regalan al compañero.
+> - **Menú nuevo / New menu (mod60):** el co-op tiene su propia ventana al apretar Insert (se mueve y se agranda), con cuatro páginas: **Play** (compañero, teletransporte, invitar, dar objetos), **Fix** (cuando algo se traba, cada botón dice para qué es), **Options** y **More** (diagnóstico, qué se comparte, log). Se sacaron la autoprueba y los botones que no hacían nada. Si se cierra, se abre de nuevo desde "RE9 Co-op (online)" en el menú de REFramework.
+> - **Más resistente / Hardening (mod61):**
+>   - Un error en una parte (el cuerpo del compañero, un enemigo, un mensaje) ya no frena a las demás. Queda anotado una vez por minuto en `re9coop_debug.log` como `ERROR`.
+>   - La cola de cambios durante una carga pasa de 1024 a 16384 y avisa si se llena.
+>   - Botones rechazados con "the story is moving on": si pasaron 20 s, al apretar de nuevo funcionan.
+>   - La revisión de sincronización se pide otra vez cada 12 s (hasta 3 veces) si el compañero no contesta.
+> - **Versión:** `0.17.2-mod61`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
@@ -237,7 +253,7 @@ Up to 4 players. All traffic goes through the host's PC, so only the host needs 
 - **Direct connection: "no answer from 26.x.x.x:27450"**: Check both PCs are in the same Radmin VPN / LAN network, the host has started the direct session, and Windows Firewall allows `re9.exe` (UDP 27450) on the host.
 - **`[Missing file] Character/ch/ch02/...pfb` messages on screen**: Fixed in v0.17.0 (the mod no longer probes prefab names that don't exist). They were harmless and not caused by the game's region.
 - **Doors stuck closed in an existing save (`Chap3_10` / double doors, the nurse stops at a door)**: Since v0.17.0 the mod frees them by itself a few seconds after loading. If one is still shut, open **`Insert`** → **`RE9 Co-op (online)`** and click **`Free stuck doors`**, then save at the next checkpoint/typewriter.
-- **Can't move, but the menu and inventory open**: wait 30 s (the mod lets go of the lock by itself) or click **`Unstick my controls`** in the same menu.
+- **Can't move, but the menu and inventory open**: wait 30 s (the mod lets go of the lock by itself) or press `Insert` and click **`Unstick my controls`** on the co-op window's **`Fix`** page.
 - **Script crash when clicking "Reset scripts"**: Do not use REFramework's *Reset scripts* button while co-op is active; restart the game instead.
 - **Logs & diagnostics**: Check `re2_framework_log.txt` in the game folder and `reframework/data/re9coop_sync_report.txt` from both players when debugging issues.
 

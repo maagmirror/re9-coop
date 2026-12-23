@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod56" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod61" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -35,6 +35,7 @@ local cfg = {
     loopback_face = true,     -- self test: the echo faces you (mirror) instead of copying your heading
     loopback_delay_ms = 150,  -- self test: simulated one-way latency
     shot_fx = true,           -- partner's muzzle flash light and gun sounds
+    shot_trail = true,        -- (mod57) a short line from the partner's gun to where the bullet lands
     body_sounds = true,       -- partner's footsteps, clothes, breathing: the sounds of their body
     flash_power = 2000,       -- muzzle flash light (the game's own flashlight fill light is 100)
     flash_radius = 5.0,
@@ -247,6 +248,7 @@ local function forget_player()
     me.sc_addr = 0
     me.chapter, me.kind = "", ""
     me.sc_by_mesh = {} -- (mod39) our old guns' sound containers: freed with the old scene (crash if used)
+    me.guns = nil -- (mod57)
     me.gun_set, me.last_gun, me.last_gun_snd, me.want_shot_snd = nil, nil, nil, nil -- (mod40) same
 end
 
@@ -445,7 +447,7 @@ local MSG_STORY = 21
 local MSG = { BOX = 22, SAVE = 23, GIMMICK_TRIGGER = 24, REVIVE = 25, RESCUE = 26, RECIPES = 27,
     CUTSCENE = 28, LOADED = 29, STORY_FWD = 30, DROP = 31, DROP_TAKEN = 32, PLAY_REQ = 33, PLAY = 34, KIT = 35, WORLD = 36, CHECK_REQ = 37, CHECK = 38,
     BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46,
-    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49, FLOWS = 50 }
+    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49, FLOWS = 50, FIRE = 51, IMPACT = 52, AWAY = 53, ARMS = 54, GUNS = 55 }
 local FLAG_CUTSCENE = 64
 local FLAG_DOWN, FLAG_GRABBED = 128, 256
 -- 512 (written as a number where used: the main chunk is at its 200 locals): off the ground, falling or
@@ -1005,9 +1007,9 @@ end
 
 -- Muzzle flash: a short burst of warm point light at the gun. The game's own muzzle-flash effect
 -- can't be used here (handing it the puppet's bare gun object crashed the game).
-function Puppet:flash(t_now)
+function Puppet:flash(t_now, muzzle)
     if self.state ~= "ready" or not self.visible then return end
-    local at = self:hand_position()
+    local at = muzzle or self:hand_position()
     if at == nil then return end
     if self.muzzle == nil then
         self.muzzle = light_rig(at)
@@ -1101,8 +1103,30 @@ local story_ctrl, story_reset, go_to_partner_chapter -- set in the "story" secti
 -- doors, pickups, saves, inventories). Done from REFramework's frame callbacks, such changes crashed
 -- the game a moment later on one of its worker threads (heap corruption, mostly in its lock-on scan).
 local ext = { jobs = {} }
+-- (mod61: was 1024, and what didn't fit was lost without a word: story steps, doors and pickups wait here during a load)
 ext.later = function(fn)
-    if #ext.jobs < 1024 then ext.jobs[#ext.jobs + 1] = fn end
+    if #ext.jobs < 16384 then ext.jobs[#ext.jobs + 1] = fn else ext.fault("too much waiting for the game", "a change was dropped") end
+end
+-- (mod61) An error: said once, then at most once a minute with how many there were, and written to the debug log. One
+-- that came every frame pushed all the rest out of both logs.
+ext.faults = {}
+ext.fault = function(what, err)
+    local key = what .. tostring(err)
+    local e, t = ext.faults[key], os.clock()
+    if e == nil then
+        e = { n = 0, t = -100 }
+        ext.faults[key] = e
+    end
+    e.n = e.n + 1
+    if t - e.t < 60 then return end
+    e.t = t
+    say("%s: %s%s", what, tostring(err), e.n > 1 and string.format(" (%d times)", e.n) or "")
+    if ext.dbg then pcall(ext.dbg, "ERROR %s: %s (%d)", what, tostring(err), e.n) end
+end
+ext.try = function(what, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then ext.fault(what, err) end
+    return ok
 end
 
 -- (modified build) diagnostic log: what the door and enemy sync did and why, the last 600 lines, written
@@ -1165,13 +1189,15 @@ me.is_gun = function(a)
     return a ~= 0 and (a == me.weapon_go_addr or (me.gun_set ~= nil and me.gun_set[a] == true))
 end
 me.refresh_gun_set = function()
-    local set = {}
+    local set, guns = {}, {}
     pcall(function()
         local c = me.go:call("get_Transform"):call("get_Child")
         while c do
             local cgo = c:call("get_GameObject")
             if (cgo:call("get_Name") or ""):match("^arm") then
                 set[cgo:get_address()] = true
+                local g = cgo:call("getComponent(System.Type)", me.T_GUN)
+                if g then guns[cgo:call("get_Name")] = { gun = g, go = cgo } end
                 local cc = c:call("get_Child")
                 while cc do
                     set[cc:call("get_GameObject"):get_address()] = true
@@ -1181,8 +1207,9 @@ me.refresh_gun_set = function()
             c = c:call("get_Next")
         end
     end)
-    me.gun_set = set
+    me.gun_set, me.guns = set, guns
 end
+me.T_GUN = sdk.typeof("app.Gun")
 
 sdk.hook(M_MUZZLE, function(args)
     if #fx_out >= 32 then return end
@@ -1200,7 +1227,8 @@ end, nil)
 -- Every sound our gun makes (shot, tail, mechanics, raise / lower, empty click): the first
 -- GameObject argument is the gun. Compared as raw pointers: this runs for every sound in the game.
 sdk.hook(M_SND_FULL, function(args)
-    if fx_replaying or #fx_out >= 32 then return end
+    if fx_replaying then return end
+    if ext.gunfx.is_shot(args) or #fx_out >= 32 then return end
     if me.is_gun(sdk.to_int64(args[4])) then
         local id = sdk.to_int64(args[3]) & 0xFFFFFFFF
         fx_out[#fx_out + 1] = string.pack("<BI4", MSG_SOUND, id)
@@ -1227,6 +1255,8 @@ sdk.hook(sdk.find_type_definition("soundlib.SoundContainer"):get_method(
     local src = ri and ri:get_field("<SrcGameObj>k__BackingField")
     if src == nil or src:get_address() ~= me.go_addr then return end
     local id = ri:get_field("_TriggerId")
+    local sh = me.shot
+    if id and sh and sh.id == id & 0xFFFFFFFF and os.clock() - sh.t < 0.4 then me.shot_kind = 1 return end -- (mod57)
     if id then fx_out[#fx_out + 1] = string.pack("<BI4", MSG.BODY_SOUND, id & 0xFFFFFFFF) end
 end, nil)
 
@@ -1304,7 +1334,8 @@ end
 local function play_partner_sound(p, id, sc_override)
     local pup = p.puppet
     if not cfg.shot_fx or pup == nil or pup.state ~= "ready" or not pup.visible then return end
-    local sc = sc_override or (p.weapon and me.sc_for_mesh(p.weapon.mesh)) or me.weapon_sc or me.player_sc
+    -- (mod57, mod58) by weapon ID: the same gun with another skin has another mesh
+    local sc = sc_override or ext.gunfx.sc_of(p.gun_id) or (p.weapon and me.sc_for_mesh(p.weapon.mesh)) or me.weapon_sc or me.player_sc
     local pos = pup:hand_position()
     if sc == nil or pos == nil then return end
     if me.partner_far(pup) then return end
@@ -1326,6 +1357,458 @@ local function play_partner_sound(p, id, sc_override)
     fx_replaying = false
 end
 
+-- (mod57) The partner's shots, from the game's own calls. Up to now a shot was guessed from the muzzle effect and
+-- from sounds whose source is the gun, and played through "our gun with the same mesh": another gun, or the same one
+-- with a skin, was silent, and where the bullets went was never sent at all.
+--   FIRE: PlayerGun.onFire of our gun: weapon ID, the shot's sound, where the muzzle is.
+--   IMPACT: EPVExpertObjectLandingCustom.playForShell, the call that draws a bullet's hit (sparks, dust, hole) and
+--   nothing else: made again on the partner's side with the same arguments. It does no damage.
+ext.gunfx = (function()
+    local G = { n = {}, trails = {}, spots = {}, spot_i = 0 }
+    -- a crash can't be caught from here: the first hit drawn leaves a mark, taken away 10 s later. Still there at
+    -- the next start: the game closed right after it, and hits stay off
+    local MARK = "re9coop_hit_try.txt"
+    pcall(function()
+        if fs.read(MARK) == "trying" then
+            G.off = true
+            fs.write(MARK, "off")
+            say("the game closed right after drawing a partner's bullet hit: that stays off (to try again, untick and tick 'Partner's muzzle flash and gun sounds')")
+        elseif fs.read(MARK) == "off" then
+            G.off = true
+        end
+    end)
+    G.again = function()
+        G.off, G.bad = nil, {}
+        for n, l in pairs(G.loaded) do
+            if l.state == "none" then G.loaded[n] = nil end
+        end
+        pcall(fs.write, MARK, "")
+        pcall(fs.write, "re9coop_gun_try.txt", "")
+    end
+    local T_LAND, T_SHELL = sdk.typeof("app.EPVExpertObjectLandingCustom"), sdk.typeof("app.ShellBase")
+    local function note(what, fmt, ...)
+        local n = (G.n[what] or 0) + 1
+        G.n[what] = n
+        if n <= 3 or n % 100 == 0 then ext.dbg("shots: %s #%d " .. fmt, what, n, ...) end
+    end
+    local function valid(o)
+        if o == nil then return false end
+        local ok, v = pcall(o.call, o, "get_Valid")
+        return ok and v == true
+    end
+    local function finite(v) return v.x == v.x and v.y == v.y and v.z == v.z and math.abs(v.x) + math.abs(v.y) + math.abs(v.z) < 1e6 end
+
+    G.container = function(own)
+        local ok, sc = pcall(own.gun.call, own.gun, "get_SoundContainer")
+        return ok and sc or own.go:call("getComponent(System.Type)", TYPE_SOUND)
+    end
+    -- the sound of the shot we've just sent: not sent again; where the game plays it is learned (1: our player's
+    -- container, 2: the gun's)
+    G.is_shot = function(args)
+        local sh = me.shot
+        if sh == nil or sdk.to_int64(args[3]) & 0xFFFFFFFF ~= sh.id or os.clock() - sh.t > 0.4 then return false end
+        local src, sc = sdk.to_int64(args[4]), sdk.to_int64(args[2])
+        if not me.is_gun(src) and src ~= me.go_addr and sc ~= me.sc_addr then return false end
+        me.shot_kind = sc == me.sc_addr and 1 or 2
+        return true
+    end
+    local function trigger_of(gun)
+        local ok, id = pcall(gun.call, gun, "get_UseSoundTrgShot")
+        if ok and type(id) == "number" and id ~= 0 then return id & 0xFFFFFFFF end
+        ok, id = pcall(function() return gun:call("get_SoundTrgShot"):call("get_Hash") end)
+        return ok and type(id) == "number" and id & 0xFFFFFFFF or 0
+    end
+
+    -- ours, going out
+    local function on_fire(args)
+        if me.go == nil or #fx_out >= 32 then return end
+        pcall(function()
+            local gun = sdk.to_managed_object(args[2])
+            local go = gun:call("get_GameObject")
+            if not me.is_gun(go:get_address()) then
+                local o = gun:call("get_OwnerGameObject")
+                if o == nil or o:get_address() ~= me.go_addr then return end
+            end
+            -- a shotgun's onFire may call the one all guns have: one shot
+            local t, a = os.clock(), gun:get_address()
+            if G.last_a == a and t - (G.last_t or 0) < 0.03 then return end
+            G.last_a, G.last_t = a, t
+            local id, pos = trigger_of(gun), gun:call("getMuzzleJointPosition")
+            me.shot = { id = id, t = t }
+            local name = go:call("get_Name") or ""
+            fx_out[#fx_out + 1] = string.pack("<Bs1I4Bfff", MSG.FIRE, name:sub(1, 40), id, me.shot_kind or 0, pos.x, pos.y, pos.z)
+            note("fired", "%s sound %d (played by %s)", name, id, me.shot_kind == 1 and "the player" or me.shot_kind == 2 and "the gun" or "?")
+        end)
+    end
+    for _, tn in ipairs({ "app.PlayerGun", "app.PlayerShotgun", "app.PlayerMagazineGun", "app.PlayerRocketLauncher" }) do
+        local td = sdk.find_type_definition(tn)
+        local m = td and td:get_method("onFire")
+        if m then sdk.hook(m, on_fire, nil) end
+    end
+    local M_LAND = sdk.find_type_definition("app.EPVExpertObjectLandingCustom")
+    M_LAND = M_LAND and M_LAND:get_method("playForShell")
+    if M_LAND then
+        sdk.hook(M_LAND, function(args)
+            if fx_replaying or me.go == nil or #fx_out >= 32 then return end
+            pcall(function()
+                local shell = sdk.to_managed_object(args[2]):call("get_GameObject"):call("getComponent(System.Type)", T_SHELL)
+                if shell == nil then return end
+                local mine = false
+                for _, m in ipairs({ "get_Owner", "get_GenerateOwner" }) do
+                    local o = shell:call(m)
+                    local a = o and o:get_address() or 0
+                    if a ~= 0 and (a == me.go_addr or me.is_gun(a)) then mine = true end
+                end
+                if not mine then note("someone else's hit", "") return end
+                local p, n = sdk.to_valuetype(args[3], "via.vec3"), sdk.to_valuetype(args[4], "via.vec3")
+                local sid = shell:call("get_ShellID")
+                sid = sid and sid:call("ToString") or ""
+                fx_out[#fx_out + 1] = string.pack("<BffffffI4I4s1", MSG.IMPACT, p.x, p.y, p.z, n.x, n.y, n.z,
+                    sdk.to_int64(args[5]) & 0xFFFFFFFF, sdk.to_int64(args[6]) & 0xFFFFFFFF, sid:sub(1, 60))
+                note("hit", "%s at %.1f %.1f %.1f", sid, p.x, p.y, p.z)
+            end)
+        end, nil)
+    end
+
+    -- (mod58) The partner's guns are loaded here for their sound: each gun of theirs we don't carry is made from the
+    -- game's own weapon catalog, off the map, not drawn, everything on it switched off but its sound container (which
+    -- loads the gun's sound bank). Known from the list each player sends, so it's ready before the first shot.
+    G.loaded, G.want, G.guns_sent = {}, {}, ""
+    local MARK2 = "re9coop_gun_try.txt"
+    -- (mod59) by name: "trying:arm0104,...;bad:arm0201,...". Still "trying" at the next start: the game closed with
+    -- those just made (or just taken away), and only those stay off.
+    G.bad = {}
+    local function save_mark(trying)
+        local t, b = {}, {}
+        for n in pairs(trying or {}) do t[#t + 1] = n end
+        for n in pairs(G.bad) do b[#b + 1] = n end
+        pcall(fs.write, MARK2, "trying:" .. table.concat(t, ",") .. ";bad:" .. table.concat(b, ","))
+    end
+    G.risk = function(name)
+        G.at_risk = G.at_risk or {}
+        G.at_risk[name] = true
+        G.mark2_till = now() + 8
+    end
+    pcall(function()
+        local m = fs.read(MARK2) or ""
+        local tr, bad = m:match("^trying:([^;]*);bad:(.*)$")
+        for n in (bad or ""):gmatch("arm%d+") do G.bad[n] = true end
+        if tr and tr ~= "" then
+            for n in tr:gmatch("arm%d+") do G.bad[n] = true end
+            say("the game closed right after loading a partner's gun (%s): its own sound stays off (untick and tick 'Partner's muzzle flash and gun sounds' to try again)", tr)
+            save_mark()
+        end
+    end)
+    -- its weapon ID, whatever follows it in the object's name
+    G.wid = function(name) return type(name) == "string" and name:match("^arm%d+") or name end
+    G.gun_of = function(name)
+        if name == nil or me.guns == nil then return nil end
+        if me.guns[name] then return me.guns[name] end
+        for n, g in pairs(me.guns) do
+            if G.wid(n) == G.wid(name) then return g end
+        end
+    end
+    -- does that gun's container know the sound? nil: can't tell
+    local function knows(l, id)
+        if l.ids == nil then
+            local ids, n = {}, 0
+            pcall(function()
+                local list = l.sc:call("get_AllTriggerInfoListData")
+                for i = 0, list:call("get_Count") - 1 do
+                    for _, x in ipairs(elements(list:call("get_Item", i):get_field("_TriggerInfoList")) or {}) do
+                        local v = x:get_field("_TriggerId")
+                        if v then ids[v & 0xFFFFFFFF], n = true, n + 1 end
+                    end
+                end
+            end)
+            if n == 0 then -- not read, or not loaded yet: asked again, three times at most
+                l.ids_try = (l.ids_try or 0) + 1
+                if l.ids_try >= 3 then l.ids = false end
+                return nil
+            end
+            l.ids = ids
+            note("gun's sounds", "%d", n)
+        end
+        if l.ids == false then return nil end
+        return l.ids[id] == true
+    end
+    local function catalog_prefab(name)
+        local fd = sdk.find_type_definition("app.WeaponID"):get_field(name)
+        local wid = fd and fd:get_data(nil)
+        local em = sdk.get_managed_singleton("app.EquipmentManager")
+        local cat = em and em:call("get_WeaponCatalog")
+        if wid == nil or cat == nil or not cat:call("containsKey", wid) then return nil end
+        pcall(em.call, em, "addWeaponCatalogReference", wid)
+        local v = cat:call("getValue", wid, nil)
+        if v and v:get_type_definition():get_full_name() ~= "via.Prefab" then v = v:get_field("_Prefab") end
+        return v
+    end
+    G.load_step = function(name, l)
+        if l.pf == nil then
+            l.pf = catalog_prefab(name)
+            if l.pf == nil then
+                l.state = "none"
+                note("gun to load", "%s isn't in this game's catalog", name)
+                return
+            end
+            -- (the loader keeps a raw pointer to a prefab on standby: never freed)
+            l.pf:add_ref_permanent()
+            if not l.pf:call("get_Standby") then l.pf:call("set_Standby", true) end
+            l.t = now()
+            return
+        end
+        if not l.pf:call("get_Ready") then
+            if now() - l.t > 30 then l.state = "none" note("gun to load", "%s never got ready", name) end
+            return
+        end
+        G.risk(name)
+        save_mark(G.at_risk)
+        l.state = "none" -- (unless all of it goes well)
+        local at = me.go:call("get_Transform"):call("get_Position") + Vector3f.new(0, -60, 0)
+        local go = l.pf:call("instantiate(via.vec3)", at)
+        if go == nil then return end
+        l.go = go:add_ref()
+        go:call("set_DrawSelf", false)
+        for _, c in ipairs(elements(go:call("get_Components")) or {}) do
+            local tn = c:get_type_definition():get_full_name()
+            if not tn:match("^soundlib%.") and not tn:match("[Ss]ound") and tn ~= "via.Transform" and tn ~= "via.simplewwise" then
+                pcall(c.call, c, "set_Enabled", false)
+            end
+        end
+        l.sc = go:call("getComponent(System.Type)", TYPE_SOUND)
+        l.state, l.t = l.sc and "up" or "none", now()
+        note("gun loaded", "%s, sounds %s", name, l.sc and "yes" or "no")
+    end
+    G.load_tick = function(t)
+        if G.mark2_till and t > G.mark2_till then
+            G.mark2_till, G.at_risk = nil, nil
+            save_mark()
+        end
+        if t < (G.load_t or 0) or me.go == nil then return end
+        G.load_t = t + 0.5
+        -- ours, told when they change and every 20 s (someone may have just come in)
+        local names, cur = {}, ""
+        for n, g in pairs(me.guns or {}) do
+            names[#names + 1] = n
+            if g.go:get_address() == me.weapon_go_addr then cur = n end
+        end
+        table.sort(names)
+        local list = cur .. "|" .. table.concat(names, ",")
+        if #names > 0 and #fx_out < 32 and (list ~= G.guns_sent or t > (G.guns_t or 0)) then
+            G.guns_sent, G.guns_t = list, t + 20
+            fx_out[#fx_out + 1] = string.pack("<Bs2", MSG.GUNS, list)
+        end
+        if not cfg.shot_fx or (in_cutscene and in_cutscene()) or t - (me.loaded_at or 0) < 5 then return end
+        for name in pairs(G.want) do
+            local l = G.loaded[name]
+            if l == nil and not G.bad[name] and not G.gun_of(name) then
+                local n = 0
+                for _ in pairs(G.loaded) do n = n + 1 end
+                if n >= 12 then return end
+                l = { state = "loading" }
+                G.loaded[name] = l
+            end
+            if l and l.state == "loading" then -- one at a time
+                ext.later(function()
+                    if me.go == nil or G.loaded[name] ~= l or l.state ~= "loading" then return end
+                    local ok, err = pcall(G.load_step, name, l)
+                    if not ok then l.state = "none" note("gun to load", "%s failed: %s", name, tostring(err)) end
+                end)
+                return
+            end
+        end
+    end
+    G.guns = function(p, data)
+        local _, list = string.unpack("<Bs2", data)
+        local cur, all = list:match("^([^|]*)|(.*)$")
+        if cur == nil then return end
+        if cur ~= "" then p.gun_id = cur end
+        for n in all:gmatch("arm%d+") do G.want[n] = true end
+    end
+    -- the sound container of a partner's gun: our own one of that kind, or the one loaded for it
+    G.sc_of = function(name)
+        local own = G.gun_of(name)
+        if own and valid(own.gun) then -- (mod59) one just put away or swapped is still in the list for up to 1 s
+            local sc = G.container(own)
+            if valid(sc) then return sc, "our own one" end
+        end
+        local l = name and G.loaded[G.wid(name)]
+        if l and l.state == "up" and now() - l.t > 1.0 and valid(l.sc) then return l.sc, "theirs, loaded here", l end
+        return nil
+    end
+
+    -- the partner's, coming in: their gun if we have it (above), or the nearest kind (arm00xx pistols, arm01xx shotguns...)
+    local function gun_like(name)
+        local guns = me.guns or {}
+        local mine = G.gun_of(name)
+        if mine then return mine, true end
+        local any
+        for n, g in pairs(guns) do
+            if n:sub(1, 5) == name:sub(1, 5) then return g, false end
+            if any == nil or g.go:get_address() == me.weapon_go_addr then any = g end
+        end
+        return any, false
+    end
+    G.fire = function(p, data)
+        local _, name, id, kind, x, y, z = string.unpack("<Bs1I4Bfff", data)
+        p.gun_id, p.fires = name, true
+        local at = Vector3f.new(x, y, z)
+        if not cfg.shot_fx or p.puppet == nil or not finite(at) then return end
+        p.muzzle_at, p.muzzle_t = at, now()
+        p.puppet:flash(now(), at)
+        ext.later(function()
+            if me.go == nil or p.puppet == nil then return end
+            if name:match("^arm%d") then G.want[G.wid(name)] = true end
+            local sc, what, l = G.sc_of(name)
+            if l and id ~= 0 and knows(l, id) == false then
+                note("not that gun's sound", "%s: %d", name, id)
+                sc = nil
+            end
+            if sc then -- (mod58) their very gun
+                if p.snd_id == id and now() - (p.snd_t or -9) < 0.15 then return end
+                if (me.shot_kind or kind) == 1 and l == nil then sc = me.player_sc end
+                note("partner fired", "%s: sound %d by %s", name, id, what)
+                if id ~= 0 then G.play(p, id, sc) end
+                return
+            end
+            local own, same = gun_like(name)
+            local sound = id
+            if own and (not same or id == 0) then sound = trigger_of(own.gun) end
+            -- heard already as one of the gun's sounds, just before
+            if p.snd_id == id and now() - (p.snd_t or -9) < 0.15 and same then return end
+            local k = me.shot_kind or (kind ~= 0 and kind) or 2
+            local sc = (k == 1 or own == nil) and me.player_sc or G.container(own)
+            note("partner fired", "%s: sound %d by %s", name, sound, own == nil and "our player (no gun here)" or same and "our own one" or "another gun of ours")
+            if sound ~= 0 then G.play(p, sound, sc) end
+        end)
+    end
+    -- who can draw a hit here: the bullets of our guns wait in the scene, each with that component
+    local function lander(sid)
+        local t = now()
+        if G.comps == nil or t >= G.comps_t then
+            G.comps, G.comps_t = {}, t + 5
+            local sm = sdk.get_native_singleton("via.SceneManager")
+            local scene = sm and sdk.call_native_func(sm, sdk.find_type_definition("via.SceneManager"), "get_CurrentScene")
+            local list = scene and scene:call("findComponents(System.Type)", T_LAND)
+            for _, c in ipairs(elements(list) or {}) do
+                pcall(function()
+                    local shell = c:call("get_GameObject"):call("getComponent(System.Type)", T_SHELL)
+                    local id = shell and shell:call("get_ShellID")
+                    local n = id and id:call("ToString")
+                    if n and G.comps[n] == nil then G.comps[n] = { c = c, id = id } G.comps[#G.comps + 1] = G.comps[n] end
+                end)
+            end
+        end
+        local best = G.comps[sid]
+        for i = 1, #G.comps do
+            if best then break end
+            best = G.comps[i]
+        end
+        if best and not valid(best.c) then G.comps = nil return nil end
+        return best
+    end
+    -- something still to hang the effect on (the game gives the object that was hit)
+    local function spot(at)
+        G.spot_i = G.spot_i % 12 + 1
+        local go = G.spots[G.spot_i]
+        if go == nil then
+            go = M_GO_CREATE:call(nil, "re9coop_hit" .. G.spot_i)
+            if go == nil then return nil end
+            go = go:add_ref()
+            G.spots[G.spot_i] = go
+        end
+        go:call("get_Transform"):call("set_Position", at)
+        return go
+    end
+    G.impact = function(p, data)
+        local _, x, y, z, nx, ny, nz, mat, attr, sid = string.unpack("<BffffffI4I4s1", data)
+        local at, n = Vector3f.new(x, y, z), Vector3f.new(nx, ny, nz)
+        if not cfg.shot_fx or me.go == nil or not finite(at) or not finite(n) then return end
+        if cfg.shot_trail and p.muzzle_at and now() - p.muzzle_t < 0.6 and #G.trails < 24 then
+            G.trails[#G.trails + 1] = { a = p.muzzle_at, b = at, till = now() + 0.08 }
+        end
+        ext.later(function()
+            if me.go == nil or (at - me.go:call("get_Transform"):call("get_Position")):length() > 60 then return end
+            if G.rig == nil then
+                G.rig = light_rig(at)
+                rig_enable(G.rig, false, false, false)
+            end
+            if G.rig and G.rig.point then
+                local pt = G.rig.point
+                G.rig.go:call("get_Transform"):call("set_Position", at + n * 0.1)
+                pt:call("set_Color", Vector3f.new(1.0, 0.72, 0.38))
+                pt:call("set_ShadowEnable", false)
+                pt:call("set_Radius", 2.0)
+                pt:call("set_Intensity", 500.0)
+                pt:call("set_Enabled", true)
+                G.rig_until = now() + 0.05
+            end
+            if G.off then return end
+            local l = lander(sid)
+            local go = l and spot(at)
+            note("partner's hit", "%s at %.1f %.1f %.1f, drawn by %s", sid, x, y, z, l and l.id:call("ToString") or "nobody here")
+            if go == nil then return end
+            if not G.marked then
+                G.marked, G.mark_till = true, now() + 10
+                pcall(fs.write, MARK, "trying")
+            end
+            fx_replaying = true
+            local ok, err = pcall(M_LAND.call, M_LAND, l.c, at, n, mat, attr, l.id, go)
+            fx_replaying = false
+            if not ok then -- never insist on a call that fails
+                G.off = true
+                ext.dbg("shots: drawing a hit failed, off until the next start: %s", tostring(err))
+            end
+        end)
+    end
+    G.draw = function()
+        local t = now()
+        if G.mark_till and t > G.mark_till then
+            G.mark_till = nil
+            pcall(fs.write, MARK, "")
+        end
+        if G.rig_until and t >= G.rig_until then
+            G.rig_until = nil
+            if G.rig and G.rig.point then G.rig.point:call("set_Enabled", false) end
+        end
+        for i = #G.trails, 1, -1 do
+            local l = G.trails[i]
+            if t >= l.till then
+                table.remove(G.trails, i)
+            else
+                -- in pieces: the ones behind the camera have no place on the screen
+                local prev
+                for k = 0, 8 do
+                    local sp = draw.world_to_screen(l.a + (l.b - l.a) * (k / 8))
+                    if sp and prev then draw.line(prev.x, prev.y, sp.x, sp.y, 0x9060C8FF) end
+                    prev = sp
+                end
+            end
+        end
+    end
+    -- the scene goes: nothing of it is kept
+    G.reset = function()
+        for i, go in pairs(G.spots) do pcall(destroy_go, go) G.spots[i] = nil end
+        if G.rig then pcall(destroy_go, G.rig.go) end
+        G.rig, G.rig_until, G.comps, G.trails = nil, nil, nil, {}
+        me.guns, me.shot = nil, nil
+        for n, l in pairs(G.loaded) do
+            if l.go then G.risk(n) end
+        end
+        if G.at_risk then save_mark(G.at_risk) end
+        for _, l in pairs(G.loaded) do
+            if l.go then pcall(destroy_go, l.go) end
+        end
+        G.loaded, G.guns_sent = {}, "" -- (made again after the load: G.want stays)
+    end
+    G.play = play_partner_sound
+    return G
+end)()
+re.on_frame(function()
+    pcall(ext.gunfx.draw)
+    pcall(ext.gunfx.load_tick, now())
+end)
+
 -- A load screen or chapter change can tear down scene objects, ours included; never keep
 -- references across it.
 on_player_lost = function()
@@ -1337,6 +1820,7 @@ on_player_lost = function()
     -- objects are alive, so enemy and NPC copies get their AI back before they're forgotten. Forgotten
     -- with it off, they stood frozen (or ran invisible) for the rest of the scene.
     local alive = me.redetect_same == true and not ext.unloading
+    pcall(ext.gunfx.reset)
     if alive and ext.npc and ext.npc.release_all then pcall(ext.npc.release_all, true) end
     if enemies_reset then enemies_reset(alive) end
     if world_reset then world_reset() end
@@ -1447,14 +1931,25 @@ local function on_ctrl(from, data)
             -- gun's shot plays for it instead (known once we've fired ours in this scene).
             local lg = me.last_gun
             -- (only while that gun is still one of ours: its sound container lives with it)
-            if lg and lg.go_addr == me.go_addr and lg.sc and me.is_gun(lg.gun or 0)
+            if not p.fires and lg and lg.go_addr == me.go_addr and lg.sc and me.is_gun(lg.gun or 0)
                 and not (p.weapon and me.sc_for_mesh(p.weapon.mesh)) then
                 play_partner_sound(p, lg.id, lg.sc)
             end
         end
     elseif kind == MSG_SOUND then
         local _, id = string.unpack("<BI4", data)
+        p.snd_id, p.snd_t = id, now()
         play_partner_sound(p, id)
+    elseif kind == MSG.FIRE then
+        ext.gunfx.fire(p, data)
+    elseif kind == MSG.IMPACT then
+        ext.gunfx.impact(p, data)
+    elseif kind == MSG.GUNS then
+        ext.gunfx.guns(p, data)
+    elseif kind == MSG.AWAY then
+        if ext.foes_away then ext.foes_away(from, data) end
+    elseif kind == MSG.ARMS and ext.arms_ctrl then
+        ext.arms_ctrl(from, data)
     elseif kind == MSG.BODY_SOUND then
         local _, id = string.unpack("<BI4", data)
         me.play_body_sound(p, id)
@@ -1542,20 +2037,20 @@ local function receive()
     local t_now = now()
     for _, m in ipairs(net.recv(CH_CTRL, 64)) do
         stats.rx, stats.rx_bytes = stats.rx + 1, stats.rx_bytes + #m.data
-        pcall(on_ctrl, m.from, m.data)
+        ext.try("message " .. tostring(string.byte(m.data, 1)) .. " error", on_ctrl, m.from, m.data) -- (mod61) said, not swallowed
     end
     for _, m in ipairs(net.recv(CH_POSE, 256)) do
         stats.rx, stats.rx_bytes = stats.rx + 1, stats.rx_bytes + #m.data
-        on_pose(m.from, m.data, t_now)
+        ext.try("pose error", on_pose, m.from, m.data, t_now)
     end
     for _, m in ipairs(net.recv(CH_ENEMY, 512)) do
         stats.rx, stats.rx_bytes = stats.rx + 1, stats.rx_bytes + #m.data
         if string.byte(m.data, 1) == MSG.NPC then
-            if ext.npc then ext.npc.recv(m.from, m.data, t_now) end
+            if ext.npc then ext.try("NPC message error", ext.npc.recv, m.from, m.data, t_now) end
         elseif string.byte(m.data, 1) == MSG.NPC_OWNERS then
             if ext.npc then pcall(ext.npc.recv_owners, m.from, m.data) end
         elseif enemy_recv then
-            enemy_recv(m.from, m.data, t_now)
+            ext.try("enemy message error", enemy_recv, m.from, m.data, t_now)
         end
     end
 end
@@ -1758,6 +2253,8 @@ end
 
 -- Our own calls on a spawn control (the suspend guard below lets these through).
 local function ctl_request(ctl, method)
+    local b = method ~= "requestSpawn" and method ~= "requestResume" and foes.big_ctl[ctl:get_address()]
+    if b then foes.up[b] = nil end -- (mod59) put away by us: not the story's doing
     foes.self_call = true
     local ok = pcall(ctl.call, ctl, method)
     foes.self_call = false
@@ -1790,7 +2287,7 @@ ext.foes_gui = function()
         -- only while it's still the same enemy (a load or a new context in between: dropped)
         if foes.index[j.id] == j.e then
             local ok, err = pcall(j.fn)
-            if not ok then say("enemy error: %s", tostring(err)) end
+            if not ok then ext.fault("enemy error", err) end
         end
     end
 end
@@ -1849,6 +2346,8 @@ enemies_reset = function(scene_alive)
     foes.dead_loaded, foes.dead_sig = nil, nil -- (mod31) reloaded from the file for the chapter
     foes.peer_kill_t, foes.peer_kill_tries, foes.dead_sent_peers, foes.next_dead_scan = {}, {}, {}, 0
     foes.handed, foes.own_ctl, foes.hidden = {}, {}, {} -- (mod37, mod39)
+    foes.away, foes.away_gone, foes.forced, foes.big_ctl = {}, {}, {}, {} -- (mod58)
+    foes.up, foes.refused = {}, {} -- (mod59)
     foes.todo, foes.todo_key = {}, {} -- (mod44)
 end
 
@@ -2281,6 +2780,52 @@ local function send_owners(changes, to)
     send_ctrl(table.concat(t), to or foes.peer_id)
 end
 
+-- (mod58) A boss the host's own story puts away is away for everyone. It comes and goes by the story (cp_B700 in
+-- Chap4_10): the host's game put it away, 3 s later it counted as "gone at the host" and was given to the guest, whose
+-- game was told to keep it up; from then on neither game could put it away and the mission stood still at that step
+-- (4098492677 at 330, 2026-12-22). It's the story within 40 m of the host, or (mod59) over 150 m from everybody: that
+-- same boss was moved 1527 m away first and put away there. In between, an area may have gone off behind the host.
+foes.away, foes.away_gone, foes.forced, foes.big_ctl, foes.up, foes.refused = {}, {}, {}, {}, {}, {}
+foes.story_place = function(pos)
+    local okm, my = pcall(function() return me.go:call("get_Transform"):call("get_Position") end)
+    if not okm or my == nil or pos == nil then return false end
+    local d = (pos - my):length()
+    if d < 40 then return true end
+    for _, p in pairs(foes.chapter_peers) do
+        local s = p.snaps and #p.snaps > 0 and p.snaps[#p.snaps]
+        if s then d = math.min(d, (pos - s.pos):length()) end
+    end
+    return d > 150
+end
+-- (mod59) one our game has up only because we made it (the partner's was first): in its first 30 s its own rules may
+-- not want it yet. Asked for later than that, and never before, it's the story.
+foes.story_boss = function(id, e)
+    if not foes.bosses[e.kind or ""] or foes.dead[id] or foes.peer_dead[id] then return false end
+    local f = foes.forced[id]
+    return f == nil or (now() - f > 30 and not foes.refused[id])
+end
+foes.story_away = function(id, e)
+    foes.away[id], foes.away_gone[id], foes.up[id] = now(), nil, nil
+    foes.away_told = foes.away_told or {}
+    foes.away_told[id] = now()
+    ext.dbg("enemy %s %s: the host's story puts it away, for everyone", id:sub(1, 8), tostring(e.kind))
+    foes.assigned[id] = "HOST"
+    foes.assigned_t = foes.assigned_t or {}
+    foes.assigned_t[id] = now()
+    foes.next_full_owners = 0
+    send_ctrl(string.pack("<Bs1s1", MSG.AWAY, me.chapter, id))
+end
+-- a guest: told so
+ext.foes_away = function(from, data)
+    local st = session.status
+    if foes.arbiter or not (st and from == st.owner) then return end
+    local _, chapter, id = string.unpack("<Bs1s1", data)
+    if chapter ~= me.chapter then return end
+    foes.away[id] = now()
+    foes.away_n = foes.away_n or {}
+    foes.away_n[id] = 0
+end
+
 -- Multi-player owner decision across 1..4 candidates ({ id, dist, here, down }).
 foes.owner_decision_multi = function(cur_id, dead, boss, cands)
     if #cands <= 1 then return cands[1] and cands[1].id or "HOST" end
@@ -2371,6 +2916,21 @@ local function arbitrate(t_now)
     local seen = {}
     local function decide(id, pos, dead, kind, here)
         seen[id] = true
+        if foes.away[id] then -- (mod58) 45 s for the guest's game to put it away; still up after that, it's needed there
+            -- (mod59: was 20 s, with the guest told only once; the time a guest spends in a cutscene doesn't count)
+            for _, pp in ipairs(plist) do
+                if pp.scene then foes.away[id] = foes.away[id] + 0.5 break end
+            end
+            if not here and not dead and t_now - foes.away[id] < 45 then
+                if t_now - ((foes.away_told or {})[id] or 0) > 4 then
+                    foes.away_told[id] = t_now
+                    send_ctrl(string.pack("<Bs1s1", MSG.AWAY, me.chapter, id))
+                end
+                return
+            end
+            if here and not foes.away_gone[id] and t_now - foes.away[id] < 10 then return end -- still on its way out
+            foes.away[id] = nil
+        end
         -- dead in a partner's game (its stream, its presence report or its dead list) counts as dead
         -- here too: judged by our own copy alone, the enemy a guest had just killed was handed to us
         -- (we were nearer) and its AI came back here, so it went on attacking the host
@@ -2456,8 +3016,30 @@ local function arbitrate(t_now)
             end
         end
     end
-    for id, e in pairs(foes.index) do
+    for id, e in pairs(foes.index) do foes.each("owner", id, function()
         local ok_sp, is_sp = pcall(e.ctx.call, e.ctx, "get_IsSpawn")
+        if ok_sp and is_sp and foes.big(e.kind) and t_now >= (e.big_t or 0) then -- (mod58)
+            e.big_t = t_now + 5
+            local okc, ctl = pcall(spawn_control, e)
+            if okc and ctl then foes.big_ctl[ctl:get_address()] = id end
+        elseif ok_sp and not is_sp and foes.forced[id] and t_now - foes.forced[id] > 5 then
+            foes.forced[id], foes.refused[id] = nil, nil
+        end
+        -- (mod59) gone without the request we listen to (the game has other ways to put one away): seen by the result
+        local up = foes.up[id]
+        if ok_sp and not is_sp and up then
+            foes.up[id] = nil
+            local okd, dd = pcall(e.ctx.call, e.ctx, "get_IsDead")
+            if not foes.away[id] and not up.dead and okd and not dd and up.place and foes.story_boss(id, e) then
+                pcall(foes.story_away, id, e)
+            end
+        elseif ok_sp and is_sp and foes.bosses[e.kind or ""] then
+            pcall(function()
+                local pos = e.ctx:call("get_GameObject"):call("get_Transform"):call("get_Position")
+                foes.up[id] = { place = foes.story_place(pos), dead = e.ctx:call("get_IsDead") }
+            end)
+        end
+        if ok_sp and not is_sp and foes.away[id] then foes.away_gone[id] = true end
         if ok_sp and is_sp then
             local ok_g, go = pcall(e.ctx.call, e.ctx, "get_GameObject")
             local ok_p, p = pcall(function() return go and go:call("get_Transform"):call("get_Position") end)
@@ -2474,7 +3056,7 @@ local function arbitrate(t_now)
                 for pid, ch in pairs(per_peer) do ch[#ch + 1] = { id, false } end
             end
         end
-    end
+    end) end
     for pid, pmap in pairs(foes.presence) do
         if foes.chapter_peers[pid] then
             for id, pr in pairs(pmap) do
@@ -2658,7 +3240,23 @@ sdk.hook(M_ADD_RHP, forward_damage(1), nil)
 -- Our own spawn logic puts enemies away by its rules (e.g. a wave spawner every ~10 s, or us being far
 -- from the spawn area). While the owner still has the enemy, refuse.
 local function guard_suspend(args)
-    if foes.self_call or not foes.active or foes.scene_hold() then return end
+    if foes.self_call or not foes.active then return end
+    local bid = foes.arbiter and foes.big_ctl[sdk.to_int64(args[2])] -- (mod58)
+    local be = bid and foes.index[bid]
+    -- (mod59: that control may be gone and another one live at its address)
+    if be and be.ctl and be.ctl:get_address() == sdk.to_int64(args[2]) and foes.bosses[be.kind or ""] then
+        if foes.away[bid] then return end
+        if foes.story_boss(bid, be) then
+            local okp, pos = pcall(function() return be.ctx:call("get_GameObject"):call("get_Transform"):call("get_Position") end)
+            if okp and foes.story_place(pos) then
+                pcall(foes.story_away, bid, be)
+                return
+            end
+        elseif foes.forced[bid] and now() - foes.forced[bid] <= 30 then
+            foes.refused[bid] = true
+        end
+    end
+    if foes.scene_hold() or foes.away[foes.ctl_owner[sdk.to_int64(args[2])] or ""] then return end
     local id = foes.ctl_owner[sdk.to_int64(args[2])]
     local st = id and foes.states[id]
     local grace = st and foes.big(st.kind) and 5.0 or 1.5
@@ -2801,6 +3399,14 @@ foes.dead_load = function()
 end
 
 -- Before animation: spawn / put away / puppetize / keep awake / warp the enemies they own.
+-- (mod61) one enemy's error doesn't stop the others
+foes.each = function(what, id, fn)
+    local ok, err = pcall(fn)
+    if ok then return end
+    local e = foes.index[id]
+    ext.fault(string.format("enemy %s (%s)", tostring(e and e.kind), what), err)
+end
+
 local function enemies_tick(t_now)
     refresh_index(t_now)
     -- (mod31) the partner's dead of this chapter come back after a load; the list is kept every 5 s
@@ -2820,7 +3426,39 @@ local function enemies_tick(t_now)
     local rt = peer_render_time(t_now)
     local ok_my, my_pos = pcall(function() return me.go and me.go:call("get_Transform"):call("get_Position") end)
     if not ok_my then my_pos = nil end
-    for id, st in pairs(foes.states) do
+    -- (mod58) see foes.story_away
+    for id, at in pairs(foes.away) do foes.each("put away", id, function()
+        local e = foes.index[id]
+        if foes.arbiter then
+            -- ours again, without the "kept up" of a hand-over; what the partner still sends of it isn't taken
+            if t_now - at < 45 then
+                if foes.puppets[id] then release_puppet(id, true) end
+                foes.states[id], foes.owner[id] = nil, true
+                local h = foes.handed and foes.handed[id]
+                if h then
+                    if h.ctl_addr ~= 0 and foes.own_ctl then foes.own_ctl[h.ctl_addr] = nil end
+                    foes.handed[id] = nil
+                end
+            end
+        elseif e then
+            foes.away_n = foes.away_n or {}
+            if scene then at = math.max(at, t_now - 10) foes.away[id] = at end -- (mod59) not while a scene holds it
+            local st, n = foes.states[id], foes.away_n[id] or 0
+            if t_now - at > 20 or (st and st.last > at + 2 and st.flags & F_SPAWNED ~= 0) then
+                foes.away[id] = nil -- the host has it up again
+            else
+                set_owner(id, false)
+                if e.ctx:call("get_IsSpawn") and n < 4 and t_now - at > n * 2 and not scene then
+                    foes.away_n[id] = n + 1
+                    local ctl = spawn_control(e)
+                    release_puppet(id, false)
+                    if ctl then foes.defer("ctl" .. id, id, e, function() ctl_request(ctl, "requestSuspend") end) end
+                    if n == 0 then ext.dbg("enemy %s %s: the host's story put it away, here too", id:sub(1, 8), tostring(e.kind)) end
+                end
+            end
+        end
+    end) end
+    for id, st in pairs(foes.states) do foes.each("partner's", id, function()
         local e = foes.index[id]
         -- (modified build) a partner's enemy far from our player has no copy here: the partner ahead
         -- made ours spawn and keep updating enemies in areas this game hadn't loaded (both games crashed
@@ -2857,7 +3495,7 @@ local function enemies_tick(t_now)
                 end
             end)
         end
-        if e and foes.owner[id] == false and not st.killed and not scene then
+        if e and foes.owner[id] == false and not st.killed and not scene and not foes.away[id] then
             local pup = foes.puppets[id]
             local spawned = e.ctx:call("get_IsSpawn")
             if pup and not spawned then -- put to sleep anyway: let go, it gets respawned below
@@ -2874,6 +3512,7 @@ local function enemies_tick(t_now)
                 elseif not spawned and t_now >= (st.next_spawn or 0) then
                     -- a never-spawned enemy needs requestSpawn, one that was put away needs requestResume
                     st.next_spawn = t_now + 1.5
+                    foes.forced[id] = t_now -- (mod58)
                     st.tries = (st.tries or 0) + 1
                     local ctl = spawn_control(e)
                     if ctl then
@@ -2919,7 +3558,7 @@ local function enemies_tick(t_now)
             end
         end
         if t_now - st.last > 10 then foes.states[id] = nil end
-    end
+    end) end
     -- dead enemies reported by partner (including ones already despawned on partner's side)
     for id in pairs(foes.peer_dead) do
         local e = foes.index[id]
@@ -2937,7 +3576,7 @@ local function enemies_tick(t_now)
         end
     end
     -- what's alive here: ours keep their AI; theirs become puppets (put away if they don't send it)
-    for id, e in pairs(foes.index) do
+    for id, e in pairs(foes.index) do foes.each("here", id, function()
         local considered = foes.test == nil or id == foes.test.dst
         if considered and not scene and e.ctx:call("get_IsSpawn") then
             if foes.owner[id] == nil and foes.test == nil then foes.owner[id] = true end
@@ -2947,7 +3586,7 @@ local function enemies_tick(t_now)
                 pcall(foes.see_check, id, e, t_now)
             end
             local st = foes.states[id]
-            if foes.owner[id] == false and not e.ctx:call("get_IsDead") and not foes.peer_dead[id]
+            if foes.owner[id] == false and not foes.away[id] and not e.ctx:call("get_IsDead") and not foes.peer_dead[id]
                 and not (st and st.flags & F_DEAD ~= 0) and not (st and st.far) then -- (far: put away above)
                 local boss = foes.big(e.kind)
                 -- (mod41) not with the owner's stream stale (the states loop lets it go: made and let go
@@ -2978,9 +3617,9 @@ local function enemies_tick(t_now)
                 end
             end
         end
-    end
+    end) end
     local count = 0
-    for id, pup in pairs(foes.puppets) do
+    for id, pup in pairs(foes.puppets) do foes.each("copy", id, function()
       -- (mod39) its context gone or made again: let go without touching the old object (it may be freed),
       -- and the new one is made a copy again
       if foes.index[id] ~= pup.e then
@@ -3037,7 +3676,7 @@ local function enemies_tick(t_now)
             end
         end
       end
-    end
+    end) end
     foes.stats.puppets = count
 end
 
@@ -3062,7 +3701,7 @@ end
 -- After animation: the owner's skeleton over the puppet's own (stepped at the owner's send rate).
 local function puppets_pose(t_now)
     if foes.scene_hold() then return end -- (mod55)
-    for id, pup in pairs(foes.puppets) do
+    for id, pup in pairs(foes.puppets) do foes.each("pose", id, function()
         local st = foes.states[id]
         local grace = foes.big(pup.kind) and 2.5 or 1.2
         if st and #st.snaps > 0 and t_now - st.last < grace then
@@ -3079,7 +3718,7 @@ local function puppets_pose(t_now)
                 end
             end
         end
-    end
+    end) end
 end
 
 local function enemies_session(st_net)
@@ -5153,7 +5792,7 @@ gim.gui_tick = function()
                 end
             end
         end
-        if ok == false then say("gimmick error: %s", tostring(err)) end
+        if ok == false then ext.fault("gimmick error", err) end
     end
 end
 
@@ -6398,7 +7037,7 @@ box.late = function(t_now)
                 if not ok and tostring(err):find("unreadable", 1, true) then
                     box.queue[#box.queue + 1] = m -- nothing was applied: next time
                 else
-                    if not ok then say("box error: %s", tostring(err)) end
+                    if not ok then ext.fault("box error", err) end
                     local _, counts = read_box(inv)
                     box.known[m.key] = counts
                 end
@@ -6429,36 +7068,36 @@ local M_GUI_UPDATE = sdk.find_type_definition("app.GuiAutoSaveFlowController"):g
 if M_GUI_UPDATE then
     sdk.hook(M_GUI_UPDATE, function()
         local ok, err = pcall(box.late, now())
-        if not ok then say("item box error: %s", tostring(err)) end
+        if not ok then ext.fault("item box error", err) end
         ok, err = pcall(gim.gui_tick)
-        if not ok then say("gimmick error: %s", tostring(err)) end
+        if not ok then ext.fault("gimmick error", err) end
         if ext.foes_gui then -- (mod44) hits, deaths and spawns of shared enemies
             ok, err = pcall(ext.foes_gui)
-            if not ok then say("enemy error: %s", tostring(err)) end
+            if not ok then ext.fault("enemy error", err) end
         end
         if #ext.jobs > 0 then
             local jobs = ext.jobs
             ext.jobs = {}
             for _, fn in ipairs(jobs) do
                 ok, err = pcall(fn)
-                if not ok then say("error: %s", tostring(err)) end
+                if not ok then ext.fault("error", err) end
             end
         end
         if ext.life_gui then
             ok, err = pcall(ext.life_gui)
-            if not ok then say("grab error: %s", tostring(err)) end
+            if not ok then ext.fault("grab error", err) end
         end
         if ext.recipes_gui then
             ok, err = pcall(ext.recipes_gui)
-            if not ok then say("recipe error: %s", tostring(err)) end
+            if not ok then ext.fault("recipe error", err) end
         end
         if ext.cut_gui then
             ok, err = pcall(ext.cut_gui)
-            if not ok then say("cutscene error: %s", tostring(err)) end
+            if not ok then ext.fault("cutscene error", err) end
         end
         if ext.keys_gui then
             ok, err = pcall(ext.keys_gui)
-            if not ok then say("key item error: %s", tostring(err)) end
+            if not ok then ext.fault("key item error", err) end
         end
     end, nil)
 end
@@ -8560,6 +9199,19 @@ ext.sync_weapons = function()
 end
 
 -- make our hands hold exactly that (inside the game's GUI update)
+-- (mod58) names of what an inventory holds (and the item box with it)
+fresh.names_in = function(inv, with_box)
+    local out = {}
+    local function add(i)
+        local ok, l = pcall(box.read_box, i)
+        for _, x in ipairs(ok and l or {}) do out[x.e:match("^[^|]*")] = true end
+    end
+    if inv then add(inv) end
+    if with_box then
+        for _, b in pairs(box.box_inventories()) do add(b) end
+    end
+    return out
+end
 local function apply_kit(kit)
     if ext.lift_item_bans then pcall(ext.lift_item_bans) end
     fresh.key_base = nil
@@ -8586,6 +9238,18 @@ local function apply_kit(kit)
                 for _, x in ipairs(cur_boxes) do box.remove_panel(inv, x.key) end
                 for _, e in ipairs(panels) do
                     if box.add_entry(inv, e) then n = n + 1 else say("couldn't put %s in your hands", e:match("^[^|]*")) end
+                end
+                -- (mod58) our things are from when we last left: a weapon or key the host's world has since (given by
+                -- the story in the meantime) was thrown away right here. Put back, unless it's in the item box.
+                local have = fresh.names_in(inv, true)
+                for _, x in ipairs(cur_boxes) do
+                    local name = x.e:match("^[^|]*")
+                    local cat = fresh.cat_of and fresh.cat_of(name)
+                    if (cat == "Weapon" or cat == "KeyItem") and not have[name] then
+                        have[name] = true
+                        local put = box.add_entry(inv, x.e)
+                        say(put and "kept %s from the host's world (you didn't have it)" or "no room for %s from the host's world", name)
+                    end
                 end
                 local at = {}
                 for _, st in ipairs(elements(inv:call("getPanelStates")) or {}) do
@@ -8645,13 +9309,22 @@ local function is_key_item(id)
     return cat == "KeyItem", name
 end
 
--- key item name -> { {inv, key}, ... } in our hands
-local function key_panels()
+fresh.cat_of = function(name)
+    if fresh.key_cats[name] == nil then
+        local f = sdk.find_type_definition("app.ItemID"):get_field(name)
+        local ok, id = pcall(function() return f:get_data(nil) end)
+        if ok and id then is_key_item(id) end
+    end
+    return fresh.key_cats[name]
+end
+
+-- key item name -> { {inv, key}, ... } in our hands (mod58: weapons too when asked for)
+local function key_panels(weapons)
     local out = {}
     for _, inv in pairs(hand_inventories()) do
         for _, st in ipairs(elements(inv:call("getPanelStates")) or {}) do
             local key_item, name = is_key_item(st:call("get_ItemID"))
-            if key_item then
+            if key_item or (weapons and name and fresh.key_cats[name] == "Weapon") then
                 out[name] = out[name] or {}
                 table.insert(out[name], { inv = inv, key = st:call("get_Key") })
             end
@@ -8703,6 +9376,8 @@ ext.keys_ctrl = function(from, data)
     local _, chapter, name = string.unpack("<Bs1s1", data)
     if chapter ~= me.chapter or not world_shared() then return end
     fresh.share.want[name] = from
+    fresh.share.want_t = fresh.share.want_t or {}
+    fresh.share.want_t[name] = now()
 end
 ext.keys_gui = function()
     local sh = fresh.share
@@ -8719,7 +9394,7 @@ ext.keys_gui = function()
         sh.loaded, sh.kit_t, sh.base = me.loaded_at, fresh.kit_applied_t, nil
     end
     if ext.settled and not ext.settled() then return end
-    local cur = key_panels()
+    local cur = key_panels(true) -- (mod58) a weapon the story hands to one player goes to the other as well
     local base = sh.base
     if base == nil then
         base = {}
@@ -8729,17 +9404,23 @@ ext.keys_gui = function()
     end
     -- what a partner's story gave: ours too, once (a key we already hold or had is left alone)
     for name, from in pairs(sh.want) do
+      local weapon = fresh.cat_of(name) == "Weapon"
+      -- (mod58) a weapon waits 15 s: our own story may be about to give it (two of it otherwise)
+      if not weapon or cur[name] or t - ((sh.want_t or {})[name] or 0) > 15 then
         sh.want[name] = nil
-        if cur[name] == nil and not sh.got[name] then
+        local pk = peers[from] and peers[from].appear and peers[from].appear.kind
+        if cur[name] == nil and not sh.got[name] and not (weapon and (pk ~= me.kind or fresh.names_in(nil, true)[name])) then
             local ok_i, inv = pcall(function()
                 return me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment")):get_field("_Inventory")
             end)
             if ok_i and inv and box.add_entry(inv, name .. "|1|0|@0,0") then
                 sh.got[name], sh.added_t, base[name] = true, t, 1
+                if weapon then pcall(ext.sync_weapons) end
                 local p = peers[from]
                 say("%s's story gave you %s too", p and p.name or "your partner", name)
             end
         end
+      end
     end
     -- (mod13) a key item picked up goes to the partner too (it was only the story's): one player picked it
     -- up, the connection dropped and neither had it after. Not one taken from the item box (it was ours).
@@ -8747,8 +9428,19 @@ ext.keys_gui = function()
     -- copy, which also sets the story's pickup (a key handed over in hand opened the door but its scene
     -- never started). A lost one is kept by the inventory saved every 5 s, or recovered from the menu.
     local quiet = t - (world.picked_t or -100) > 5 and t - (box.used_t or -100) > 10 and t - (sh.added_t or -100) > 3
+    -- (mod59) money spent just before: that weapon was bought
+    local okm, money = pcall(function()
+        local m = 0
+        for _, inv in pairs(hand_inventories()) do m = m + (inv:call("get_Moneys") or 0) end
+        return m
+    end)
+    if okm then
+        if sh.money and money < sh.money then sh.spent_t = t end
+        sh.money = money
+    end
+    local bought = t - (sh.spent_t or -100) < 10
     for name, list in pairs(cur) do
-        if #list > (base[name] or 0) and quiet and not sh.got[name] then
+        if #list > (base[name] or 0) and quiet and not sh.got[name] and not (bought and fresh.key_cats[name] == "Weapon") then
             sh.got[name] = true
             send_ctrl(string.pack("<Bs1s1", MSG.KEY_GIVE, me.chapter, name))
             sh.sent = (sh.sent or 0) + 1
@@ -8758,6 +9450,47 @@ ext.keys_gui = function()
     for name in pairs(base) do
         if cur[name] == nil then base[name] = 0 end
     end
+end
+
+-- (mod58) "Give me the weapons my partner has": the partner sends the weapons of both characters, the ones we have
+-- neither in our hands nor in the item box are added.
+ext.arms_ask = function()
+    if me.go == nil or not world_shared() then say("weapons: your partner has to be in your chapter") return end
+    ext.arms_t = now()
+    send_ctrl(string.pack("<Bs2", MSG.ARMS, "?"))
+    say("weapons: asked your partner")
+end
+ext.arms_ctrl = function(from, data)
+    local _, s = string.unpack("<Bs2", data)
+    if me.go == nil then return end
+    ext.later(function()
+        if s == "?" then
+            local t = {}
+            for user, inv in pairs(hand_inventories()) do
+                for _, x in ipairs(box.read_box(inv)) do
+                    if fresh.cat_of(x.e:match("^[^|]*")) == "Weapon" then t[#t + 1] = user .. "=" .. x.e end
+                end
+            end
+            send_ctrl(string.pack("<Bs2", MSG.ARMS, "!" .. table.concat(t, ";")), from)
+            return
+        end
+        if ext.arms_t == nil or now() - ext.arms_t > 20 then return end -- never one we didn't ask for
+        ext.arms_t = nil
+        local invs, n = hand_inventories(), 0
+        for user, e in s:sub(2):gmatch("([^;=]+)=([^;]+)") do
+            local inv, name = invs[user], e:match("^[^|]*")
+            if inv and fresh.cat_of(name) == "Weapon" and not fresh.names_in(inv, true)[name] then
+                if box.add_entry(inv, e) then
+                    n = n + 1
+                    say("weapons: %s added", name)
+                else
+                    say("weapons: no room for %s: free some space and ask again", name)
+                end
+            end
+        end
+        if n > 0 then pcall(ext.sync_weapons) else say("weapons: nothing added (in your hands or the item box already, or no room)") end
+        fresh.kit_applied_t = now() -- the share takes its baseline again: these aren't the story's
+    end)
 end
 
 local function kit_file(host)
@@ -9050,8 +9783,17 @@ end
 -- the menu's buttons: true (and says so) while the story is between two scenes
 ext.chain_says_wait = function()
     local left = not in_cutscene() and ext.scene_chain()
-    if left then say("the story is moving on to its next scene: wait (%.0f s at most), then try again", left) end
-    return left and true or false
+    if not left then return false end
+    -- (mod61) 20 s after the last scene (the longest real gap was 17 s) a second press goes through: it's stuck
+    -- (2026-12-22 19:07: the player held for 45 s with every button refused)
+    if left < 25 and now() - (ext.chain_asked or -100) < 8 then
+        ext.dbg("a button pressed again while the story seems to move on (%.0f s left): let through", left)
+        return false
+    end
+    if left < 25 then ext.chain_asked = now() end
+    say(left < 25 and "the story may be moving on to its next scene (%.0f s at most). Still stuck? Press it again"
+        or "the story is moving on to its next scene: wait (%.0f s at most), then try again", left)
+    return true
 end
 
 -- (mod49) What holds our player, written to reframework/data/re9coop_stuck.txt: who occupies it, its fields and
@@ -10214,7 +10956,9 @@ local function request(why)
     ext.later(function()
         local ok, d = pcall(digest, why == "story")
         if not ok then say("sync check failed here: %s", tostring(d)) end
-        send_ctrl(string.pack("<Bs4", MSG.CHECK_REQ, ok and json.dump_string(d) or ""), p.id)
+        local blob = string.pack("<Bs4", MSG.CHECK_REQ, ok and json.dump_string(d) or "")
+        send_ctrl(blob, p.id)
+        if check.waiting then check.waiting.blob, check.waiting.next = blob, now() + 12 end -- (mod61)
     end)
     return "asked " .. tostring(p.name)
 end
@@ -10265,6 +11009,12 @@ ext.check_late = function(t_now)
     if check.waiting and t_now - check.waiting.t > 60 then
         say("sync check (%s): no answer from your partner in 60 s", check.waiting.why)
         check.waiting = nil
+    end
+    -- (mod61) asked again every 12 s: a partner loading or in a menu answered nothing, and a missing step waited on
+    local w = check.waiting
+    if w and w.blob and t_now >= w.next and (w.tries or 0) < 3 then
+        w.next, w.tries = t_now + 12, (w.tries or 0) + 1
+        send_ctrl(w.blob, w.id)
     end
     local st = session.status
     local p = partner_to_follow and partner_to_follow()
@@ -11643,19 +12393,19 @@ end
 re.on_pre_application_entry("UpdateBehavior", function()
     if net == nil then return end
     local t_now = now()
-    local ok, err = pcall(function()
-        refresh_player()
-        tick_session(t_now)
-        receive()
-        for _, p in pairs(peers) do update_peer(p, t_now) end
-        enemies_update(t_now)
-        if ext.npc then ext.npc.tick(t_now) end
-        if ext.charsel_tick then ext.charsel_tick(t_now) end
-        if ext.life_tick then ext.life_tick(t_now) end
-        if ext.ground_tick then ext.ground_tick(t_now) end
-        if ext.lobby_tick then ext.lobby_tick(t_now) end
-    end)
-    if not ok then say("error: %s", tostring(err)) end
+    -- (mod61) each part by itself: an error in one (a partner's body, say) stopped all the ones after it, enemies and
+    -- getting up included, for as long as it lasted
+    local try = ext.try
+    try("player error", refresh_player)
+    try("session error", tick_session, t_now)
+    try("receive error", receive)
+    for _, p in pairs(peers) do try("partner error", update_peer, p, t_now) end
+    try("enemy update error", enemies_update, t_now)
+    if ext.npc then try("NPC update error", ext.npc.tick, t_now) end
+    if ext.charsel_tick then try("character error", ext.charsel_tick, t_now) end
+    if ext.life_tick then try("down / rescue error", ext.life_tick, t_now) end
+    if ext.ground_tick then try("ground error", ext.ground_tick, t_now) end
+    if ext.lobby_tick then try("lobby error", ext.lobby_tick, t_now) end
     if t_now - stats.rate_t >= 1 then
         stats.tx_kbps = stats.tx_bytes * 8 / 1000 / math.max(0.001, t_now - stats.rate_t)
         stats.rx_kbps = stats.rx_bytes * 8 / 1000 / math.max(0.001, t_now - stats.rate_t)
@@ -11668,34 +12418,34 @@ re.on_application_entry("LateUpdateBehavior", function()
     if net == nil then return end
     local t_now = now()
     local ok, err = pcall(tick_send, t_now)
-    if not ok then say("send error: %s", tostring(err)) end
+    if not ok then ext.fault("send error", err) end
     ok, err = pcall(enemies_late, t_now)
-    if not ok then say("enemy error: %s", tostring(err)) end
+    if not ok then ext.fault("enemy error", err) end
     ok, err = pcall(ext.npc.late, t_now)
-    if not ok then say("NPC error: %s", tostring(err)) end
+    if not ok then ext.fault("NPC error", err) end
     ok, err = pcall(world_late, t_now)
-    if not ok then say("world error: %s", tostring(err)) end
+    if not ok then ext.fault("world error", err) end
     ok, err = pcall(gimmicks_late, t_now)
-    if not ok then say("gimmick error: %s", tostring(err)) end
+    if not ok then ext.fault("gimmick error", err) end
     ok, err = pcall(story_late, t_now)
-    if not ok then say("story error: %s", tostring(err)) end
+    if not ok then ext.fault("story error", err) end
     ok, err = pcall(saves.late, t_now)
-    if not ok then say("save error: %s", tostring(err)) end
+    if not ok then ext.fault("save error", err) end
     ok, err = pcall(ext.recipes_late, t_now)
-    if not ok then say("recipe error: %s", tostring(err)) end
+    if not ok then ext.fault("recipe error", err) end
     ok, err = pcall(ext.sync_late, t_now)
-    if not ok then say("sync error: %s", tostring(err)) end
+    if not ok then ext.fault("sync error", err) end
     ok, err = pcall(ext.fresh_late, t_now)
-    if not ok then say("co-op playthrough error: %s", tostring(err)) end
+    if not ok then ext.fault("co-op playthrough error", err) end
     ok, err = pcall(ext.check_late, t_now)
-    if not ok then say("sync check error: %s", tostring(err)) end
+    if not ok then ext.fault("sync check error", err) end
     if ext.doors_fix and ext.doors_fix.auto_late then
         ok, err = pcall(ext.doors_fix.auto_late, t_now)
-        if not ok then say("doors error: %s", tostring(err)) end
+        if not ok then ext.fault("doors error", err) end
     end
     if ext.lock_props then
         ok, err = pcall(ext.lock_props.late, t_now)
-        if not ok then say("lock item error: %s", tostring(err)) end
+        if not ok then ext.fault("lock item error", err) end
     end
     if ext.lobby_late then pcall(ext.lobby_late) end
 end)
@@ -11722,7 +12472,7 @@ re.on_frame(function()
     if ext.mark_draw then
         local ok, err = pcall(ext.mark_draw)
         if not ok then
-            say("marker error: %s", tostring(err))
+            ext.fault("marker error", err)
             ext.mark_draw = nil
         end
     end
@@ -13520,199 +14270,179 @@ end)()
 -------------------------------------------------------------------------------------------------
 local ui = { join_id = "", friends = nil, friends_t = 0 }
 
-re.on_draw_ui(function()
-    if not imgui.tree_node("RE9 Co-op (online) v" .. VERSION) then return end
-    if net == nil then
-        imgui.text_colored("re9coop_net.dll is missing from reframework/plugins.", 0xFF4040FF)
-        imgui.tree_pop()
-        return
-    end
-    local st = session.status or net.status()
-    if not st.steam and not st.direct then
-        imgui.text_colored("Steam isn't ready: " .. tostring(st.error) .. " (a direct connection, below, works without it)", 0xFF4040FF)
-    end
-    imgui.text("You: " .. net.my_name() .. "   player: " .. (me.kind ~= "" and me.kind or "-") .. "   area: " .. (me.chapter ~= "" and me.chapter or "-"))
-    local rnames = { [100] = "OK", [3] = "Connecting...", [2] = "Waiting...", [-10] = "Retrying", [-101] = "Failed", [-102] = "Offline" }
-    local relay_txt = (st.relay_avail and st.relay_avail ~= 0) and ("   relay: " .. (rnames[st.relay_avail] or tostring(st.relay_avail))) or ""
-    imgui.text("Session: " .. st.state .. (st.is_host and "  (host)" or "") .. relay_txt .. (st.error ~= "" and ("  - " .. st.error) or ""))
-    if st.state == "in_lobby" then
-        local cnames = { [0] = "Idle", [1] = "Connecting", [2] = "FindingRoute", [3] = "Connected", [4] = "ClosedByPeer", [5] = "Problem" }
-        for _, m in ipairs(st.members or {}) do
-            if m.id ~= st.me then
-                local cs = m.conn_state or 0
-                local p2p = cs == 3 and string.format("Connected (%s, %d ms)", m.relayed and "relayed" or "direct", m.ping or -1)
-                    or ((cnames[cs] or tostring(cs)) .. ((m.conn_end and m.conn_end ~= 0) and (" end=" .. m.conn_end) or ""))
-                imgui.text("P2P (" .. (m.name ~= "" and m.name or m.id) .. "): " .. p2p)
-            end
-        end
-        if (st.send_fail or 0) > 0 then
-            imgui.text_colored(string.format("Steam send errors: %d (last EResult %d)", st.send_fail, st.last_send_err or 0), 0xFF6080FF)
-        end
-    end
+-- (mod60) The menu: a window of its own next to REFramework's (shown while Insert is open), in four pages: Play, Fix,
+-- Options, More. Each push of a color or style is taken back in the same place, also when something in between fails.
+do
+local GREEN, YELLOW, GREY, RED = 0xFF80E080, 0xFF60D0FF, 0xFFA0A0A0, 0xFF6060FF -- (AABBGGRR)
 
-    if st.state == "in_lobby" and st.direct then
+local function line_h()
+    local ok, v = pcall(imgui.calc_text_size, "Ag")
+    return ok and v and v.y or 16
+end
+
+-- a big button; w: its width (-1: the whole line)
+local function big(label, w)
+    return imgui.button(label, Vector2f.new(w or -1, line_h() * 1.9))
+end
+
+-- big buttons side by side, sharing the line: { { label, function }, ... }
+local function row(list)
+    local w = (imgui.get_window_size().x - 32 - 8 * (#list - 1)) / #list
+    for i, b in ipairs(list) do
+        if i > 1 then imgui.same_line() end
+        if big(b[1], math.max(40, math.floor(w))) then b[2]() end
+    end
+end
+
+local function hint(text) imgui.text_colored(text, GREY) end
+
+-- one folded section; always closed again, also when something in it fails
+local function section(label, fn)
+    if not imgui.tree_node(label) then return end
+    local ok, err = pcall(fn)
+    imgui.tree_pop()
+    if not ok then log.warn(TAG .. "menu: " .. label .. ": " .. tostring(err)) end
+end
+
+local function option(label, key, after)
+    local c, v = imgui.checkbox(label, cfg[key] == true)
+    if not c then return end
+    cfg[key] = v
+    save_cfg()
+    if after then after(v) end
+end
+
+local function draw_partners(st)
+    local shown = false
+    for _, p in pairs(peers) do
+        shown = true
+        local where, col = "loading", YELLOW
+        if (p.chapter or "") ~= "" then
+            if p.chapter == me.chapter then where, col = "with you", GREEN else where = "in another area (" .. p.chapter .. ")" end
+        end
+        imgui.text_colored(string.format("%s: %s%s", p.name, where, p.rtt and string.format("   %d ms", math.floor(p.rtt * 1000)) or ""), col)
+    end
+    if not shown then
+        imgui.text_colored(#(st.members or {}) > 1 and "Connecting to your partner..." or "Waiting for your partner to join", YELLOW)
+    end
+end
+
+local function draw_session(st)
+    if ext.fresh_hold and ext.fresh_hold() and me.go ~= nil then
+        imgui.text_colored("CO-OP PAUSED: you joined while your own save is loaded.", 0xFF4090FF)
+        imgui.text_colored("Join from the Main Menu to load the host's world (your saves stay untouched).", 0xFF4090FF)
+        if imgui.button("Return to Main Menu & Join Host Fresh") and ext.fresh_return_to_title then
+            ext.fresh_return_to_title()
+        end
+    elseif not st.is_host and cfg.fresh_join and me.go == nil and ext.fresh then
+        local ph = ext.fresh.phase
+        local st_txt = ph == "await_world" and (ext.fresh.parts
+                and string.format("Getting host's world (%d%%)...", ext.fresh.parts.got * 100 // math.max(1, ext.fresh.parts.total))
+                or "Getting host's world...")
+            or ph == "loading_world" and "Loading host's world..."
+            or ph == "starting" and "Starting co-op playthrough..."
+            or ph == "asked" and "Waiting for host to be in-game..."
+            or (ext.fresh.title and "Connecting to host..." or "Wait at Main Menu to join fresh...")
+        imgui.text_colored(st_txt, 0xFF80FFFF)
+    end
+    draw_partners(st)
+    imgui.spacing()
+    local held = ext.fresh_hold and ext.fresh_hold()
+    local apart = false
+    for _, p in pairs(peers) do
+        if (p.chapter or "") ~= "" and p.chapter ~= me.chapter then apart = true end
+    end
+    -- (modified build) menu buttons that change the game run in the game's update (ext.later), not from the UI
+    if not held and next(peers) ~= nil then
+        if apart then
+            if big("Go to partner's chapter") then say("%s", go_to_partner_chapter()) end
+        elseif me.go then
+            if big("Teleport to partner") and not ext.chain_says_wait() then ext.later(function() say("%s", teleport_to_partner()) end) end
+        end
+    end
+    local function leave()
+        send_ctrl(string.pack("<B", MSG_BYE))
+        session.left, session.rj, cfg.last_host = true, nil, ""
+        save_cfg()
+        net.leave()
+    end
+    if st.direct then
+        row({ { "Leave", leave } })
         imgui.text("Direct session (" .. (st.is_host and "you host it" or ("host " .. tostring(st.direct_addr))) .. "), "
             .. #st.members .. " player(s)")
         if st.is_host then
             local port = tostring(st.direct_addr):match(":(%d+)$") or tostring(cfg.direct_port)
             for i, a in ipairs(ext.direct_addrs()) do
                 if i > 4 then break end
-                imgui.same_line()
                 if imgui.button("Copy " .. a .. ":" .. port) then
                     sdk.copy_to_clipboard(a .. ":" .. port)
                     say("address %s:%s copied", a, port)
                 end
             end
         end
-    elseif st.state == "in_lobby" then
-        imgui.text("Lobby " .. st.lobby .. ", " .. #st.members .. " player(s)")
-        imgui.same_line()
-        if imgui.button("Copy lobby ID") then
-            sdk.copy_to_clipboard(st.lobby)
-            say("lobby ID %s copied", st.lobby)
-        end
+    else
+        row({ { "Invite friends", function() net.invite() end }, { "Leave", leave } })
     end
-    if st.state == "in_lobby" then
-        if ext.fresh_hold and ext.fresh_hold() and me.go ~= nil then
-            imgui.text_colored("CO-OP PAUSED: you joined while your own save is loaded.", 0xFF4090FF)
-            imgui.text_colored("Join from the Main Menu to load the host's world (your saves stay untouched).", 0xFF4090FF)
-            if imgui.button("Return to Main Menu & Join Host Fresh") and ext.fresh_return_to_title then
-                ext.fresh_return_to_title()
-            end
-        elseif not st.is_host and cfg.fresh_join and me.go == nil and ext.fresh then
-            local ph = ext.fresh.phase
-            local st_txt = ph == "await_world" and (ext.fresh.parts
-                    and string.format("Getting host's world (%d%%)...", ext.fresh.parts.got * 100 // math.max(1, ext.fresh.parts.total))
-                    or "Getting host's world...")
-                or ph == "loading_world" and "Loading host's world..."
-                or ph == "starting" and "Starting co-op playthrough..."
-                or ph == "asked" and "Waiting for host to be in-game..."
-                or (ext.fresh.title and "Connecting to host..." or "Wait at Main Menu to join fresh...")
-            imgui.text_colored(st_txt, 0xFF80FFFF)
-        end
-        if not st.direct and imgui.button("Invite friends (Steam overlay)") then net.invite() end
-        if not (ext.fresh_hold and ext.fresh_hold()) then
-            imgui.same_line()
-            -- (modified build) menu buttons that change the game run in the game's update (ext.later), not from the UI
-            if imgui.button("Teleport to partner") and not ext.chain_says_wait() then ext.later(function() say("%s", teleport_to_partner()) end) end
-            imgui.same_line()
-            if imgui.button("Go to partner's chapter") then say("%s", go_to_partner_chapter()) end
-        end
-        imgui.same_line()
-        if imgui.button("Check sync with partner") and ext.check then say("sync check: %s", ext.check.request("by hand")) end
-        if ext.story_force and imgui.button("Mission stuck: move it on one step (host)") and not ext.chain_says_wait() then ext.story_force() end -- (mod54)
-        if imgui.button("Take my partner's story progress (stuck: a scene didn't play here)") and ext.check then
-            -- (mod17) the partner must be in the game, not still loading
-            say("story: %s", ext.check.request("take"))
-        end
-        if me.go and ext.near_gimmicks and imgui.tree_node("Redo a lock/slot next to me (its scene never played)") then
-            imgui.text("Stand right at the lock / slot. Lock it again, then use the item on it again.")
-            imgui.text_colored("Don't lock DOORS: only the slot / lock where the item goes. 'Open' undoes it.", 0xFF40C0FF)
-            if imgui.button("Look around me") then
+    if me.go then
+        section("Give items to my partner", function()
+            hint("Also in the game's inventory: pick an item, then 'Give to partner'.")
+            if imgui.button("Refresh my items") then
                 ext.later(function()
-                    local ok, l = pcall(ext.near_gimmicks)
-                    ext.near_list = ok and l or {}
-                    for _, e in ipairs(ext.near_list) do
-                        log.info(TAG .. string.format("near: %.1f m %s %s %s%s %s", e.dist, tostring(e.id), tostring(e.kind), tostring(e.name),
-                            e.door and " DOOR" or "", table.concat(e.fields, " ")))
-                    end
+                    local okl, l = pcall(ext.give.items)
+                    ext.give_list = okl and l or {}
+                    if not okl then say("couldn't read your items: %s", tostring(l)) end
                 end)
             end
-            for i, e in ipairs(ext.near_list or {}) do
-                if i > 15 then break end
-                if imgui.button("Lock again##g" .. i) then ext.later(function() pcall(ext.relock_gimmick, e.gc) end) end
-                imgui.same_line()
-                if imgui.button("Open##g" .. i) then ext.later(function() pcall(ext.unlock_gimmick, e.gc) end) end
-                imgui.same_line()
-                imgui.text(string.format("%.1f m  %s%s  %s  %s  %s", e.dist, e.door and "[DOOR] " or "", tostring(e.name),
-                    tostring(e.id):sub(1, 8), tostring(e.kind), table.concat(e.fields, " ")))
-            end
-            imgui.tree_pop()
-        end
-        if ext.cut and imgui.tree_node("Play a cutscene again (one that didn't play here)") then
-            imgui.text("Newest first. Only this chapter. Play the one that was missing, once.")
-            local list = ext.cut.load_seen()
-            local shown = 0
-            for i = #list, 1, -1 do
-                local e = list[i]
-                -- (mod46) one from an earlier run may come after the loaded save: played, it breaks the story
-                if e.chapter == me.chapter and (e.run == ext.cut.RUN or ext.cut.show_old) then
-                    shown = shown + 1
-                    if imgui.button("Play##cut" .. i) then ext.later(function() ext.cut_play_saved(e) end) end
-                    imgui.same_line()
-                    imgui.text(string.format("%s  %s  (seen by %s)", tostring(e.t), tostring(e.label), tostring(e.who)))
+            for i, e in ipairs(ext.give_list or {}) do
+                if i > 30 then break end
+                if imgui.button("Give##gv" .. i) then
+                    ext.give.drop(e)
+                    ext.give_list = nil -- read again after (the stack is gone)
                 end
+                imgui.same_line()
+                imgui.text(string.format("%s x%d", tostring(e.name), e.count or 0))
             end
-            if shown == 0 then imgui.text("None recorded in this chapter since you started the game.") end
-            local ch, v = imgui.checkbox("Show scenes from earlier sessions (one that comes later in the story breaks it)", ext.cut.show_old == true)
-            if ch then ext.cut.show_old = v end
-            imgui.tree_pop()
-        end
+            if ext.give_list and #ext.give_list == 0 then imgui.text("Nothing giveable (healing, ammo, materials, subweapons).") end
+        end)
+    end
+end
+
+local function draw_join()
+    if session.rj then
+        imgui.text("Reconnecting...")
         imgui.same_line()
-        if imgui.button("Leave") then
-            send_ctrl(string.pack("<B", MSG_BYE))
-            session.left, session.rj, cfg.last_host = true, nil, ""
-            save_cfg()
-            net.leave()
-        end
-        -- items are shared straight from the in-game Inventory context menu ("Give to partner"); keep text tip here
-        if me.go then
-            imgui.text("Tip: Open Inventory and select an item -> 'Give to partner' to drop it in both games.")
-            -- (mod35) the same from here, if the inventory's menu doesn't show it
-            if imgui.tree_node("Give to partner (from here)") then
-                if imgui.button("Refresh my items") then
-                    ext.later(function()
-                        local okl, l = pcall(ext.give.items)
-                        ext.give_list = okl and l or {}
-                        if not okl then say("couldn't read your items: %s", tostring(l)) end
-                    end)
-                end
-                for i, e in ipairs(ext.give_list or {}) do
-                    if i > 30 then break end
-                    if imgui.button("Give##gv" .. i) then
-                        ext.give.drop(e)
-                        ext.give_list = nil -- read again after (the stack is gone)
-                    end
-                    imgui.same_line()
-                    imgui.text(string.format("%s x%d", tostring(e.name), e.count or 0))
-                end
-                if ext.give_list and #ext.give_list == 0 then imgui.text("Nothing giveable (healing, ammo, materials, subweapons).") end
-                imgui.tree_pop()
-            end
-        end
-    elseif st.state == "creating" or st.state == "joining" then
-        imgui.text("...")
-    else
-        if session.rj then
-            imgui.text("Reconnecting...")
-            imgui.same_line()
-            if imgui.button("Stop") then session.rj, session.left, cfg.last_host = nil, true, "" save_cfg() end
-        end
-        if imgui.button("Host a co-op session") then
+        if imgui.button("Stop") then session.rj, session.left, cfg.last_host = nil, true, "" save_cfg() end
+    end
+    row({
+        { "Host a co-op session", function()
             session.left, session.rj = false, nil
             net.host(ext.MAX_PLAYERS or 4, cfg.public_lobby and 2 or 1)
+        end },
+        { "Refresh friends", function() ui.friends = net.friends() end },
+    })
+    if ui.friends == nil then ui.friends = net.friends() end
+    imgui.spacing()
+    -- (the main menu has its own entry for it, unless that's turned off)
+    if me.go == nil and ext.lobby and not cfg.title_coop_menu then
+        if imgui.button(ext.lobby.open and "Close Title Co-op Lobby" or "Open Title Co-op Lobby") then
+            ext.later(function() if ext.lobby.open then ext.lobby.exit(false) else ext.lobby.enter() end end)
         end
-        imgui.same_line()
-        local cp, vp = imgui.checkbox("Anyone with the ID can join", cfg.public_lobby)
-        if cp then cfg.public_lobby = vp save_cfg() end
-        imgui.same_line()
-        if imgui.button("Refresh friends") or ui.friends == nil then
-            ui.friends = net.friends()
-        end
-        if ui.friends and #ui.friends > 0 then
-            imgui.text("Friends playing RE Requiem:")
-            for _, f in ipairs(ui.friends) do
-                if f.lobby ~= "" then
-                    if imgui.button("Join " .. f.name .. "##" .. f.id) then
-                        ext.join_friend(f)
-                    end
-                else
-                    imgui.text("  " .. f.name .. " (not hosting)")
+    end
+    if ui.friends and #ui.friends > 0 then
+        imgui.text("Friends playing RE Requiem:")
+        for _, f in ipairs(ui.friends) do
+            if f.lobby ~= "" then
+                if imgui.button("Join " .. f.name .. "##" .. f.id) then
+                    ext.join_friend(f)
                 end
+            else
+                imgui.text("  " .. f.name .. " (not hosting)")
             end
-        else
-            imgui.text("No friends in RE Requiem right now.")
         end
+    else
+        imgui.text("No friends in RE Requiem right now.")
+    end
+    section("Join another way (lobby ID, LAN, Radmin VPN)", function()
         local changed, v = imgui.input_text("Lobby ID", ui.join_id)
         if changed then ui.join_id = v end
         imgui.same_line()
@@ -13721,7 +14451,7 @@ re.on_draw_ui(function()
         end
         if net.direct_host then
             imgui.separator()
-            imgui.text("Direct connection, no Steam needed: LAN, Radmin VPN, Hamachi, ZeroTier, or a forwarded UDP port")
+            imgui.text("Without Steam: LAN, Radmin VPN, Hamachi, ZeroTier or an open UDP port")
             local addrs = ext.direct_addrs()
             imgui.text("Your addresses: " .. (#addrs > 0 and table.concat(addrs, ", ") or "?") .. "   (Radmin VPN: 26.x.x.x)")
             local cpp, vpp = imgui.input_text("UDP port (host)", tostring(cfg.direct_port))
@@ -13742,155 +14472,352 @@ re.on_draw_ui(function()
                 if not ext.join_any(cfg.direct_addr) then say("not an IP address: %s", cfg.direct_addr) end
             end
         end
-    end
+    end)
+end
 
-    imgui.separator()
-    if me.go == nil and ext.lobby then
-        if imgui.button(ext.lobby.open and "Close Title Co-op Lobby" or "Open Title Co-op Lobby") then
-            ext.later(function() if ext.lobby.open then ext.lobby.exit(false) else ext.lobby.enter() end end)
-        end
-    end
-    if ext.charsel then
-        local cs = ext.charsel
-        local cur_label = me.kind == "cp_A000" and "Leon" or me.kind == "cp_A100" and "Grace" or (me.kind ~= "" and me.kind or "-")
-        imgui.text("Character: " .. cur_label .. "   (choice: " .. tostring(cfg.char_pref) .. ")")
-        if imgui.button("Story default##char_auto") then
-            cfg.char_pref = "auto" save_cfg()
-            if me.go then cs.request("auto") end
-        end
-        imgui.same_line()
-        if imgui.button("Leon##char_leon") then
-            cfg.char_pref = "cp_A000" save_cfg()
-            if me.go then cs.request("cp_A000") end
-        end
-        imgui.same_line()
-        if imgui.button("Grace##char_grace") then
-            cfg.char_pref = "cp_A100" save_cfg()
-            if me.go then cs.request("cp_A100") end
-        end
-        if cs.is_swapped and cs.is_swapped() then
-            imgui.text_colored("Non-story character active: story saves are blocked. Click 'Story default' to restore & save.", 0xFF40C0FF)
-        elseif cs.status ~= "" then
-            imgui.text(cs.status)
-        end
-        imgui.text("Control mode: " .. tostring(cfg.perspective))
-        if imgui.button("Story default##persp_auto") then
-            cfg.perspective = "auto" save_cfg()
-            ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
-        end
-        imgui.same_line()
-        if imgui.button("Third Person##persp_tps") then
-            cfg.perspective = "tps" save_cfg()
-            ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
-        end
-        imgui.same_line()
-        if imgui.button("First Person##persp_fps") then
-            cfg.perspective = "fps" save_cfg()
-            ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
-        end
-    end
-    imgui.separator()
-    for id, p in pairs(peers) do
-        local pup = p.puppet
-        imgui.text(string.format("%s  area %s%s  %s  ping %s", p.name, p.chapter ~= "" and p.chapter or "?",
-            (p.chapter ~= "" and p.chapter ~= me.chapter) and " (not with you)" or "",
-            pup and pup.state or "waiting for look",
-            p.rtt and string.format("%d ms", math.floor(p.rtt * 1000)) or "-"))
-    end
-    imgui.text(string.format("net: out %.1f kbit/s, in %.1f kbit/s", stats.tx_kbps, stats.rx_kbps))
-    if foes.active then
-        imgui.text(string.format("Shared enemies: you run %d, your partner runs %d. Hits sent %d, received %d. Handovers %d.",
-            foes.stats.owned, foes.stats.puppets, foes.stats.dmg_sent, foes.stats.dmg_applied, foes.stats.handovers))
-    end
-    imgui.text(string.format("Doors: sent %d, opened for partner %d. Pickups: sent %d, removed %d.",
-        world.stats.doors_sent, world.stats.doors_applied, world.stats.items_sent, world.stats.items_applied))
-    imgui.text(string.format("Locks, puzzles, switches: sent %d, applied %d. Keys / items used: sent %d, replayed %d.",
-        gim.stats.sent, gim.stats.applied, gim.stats.live_sent, gim.stats.live_applied))
-    imgui.text(string.format("Story steps: sent %d, applied %d. Chapter jumps %d.", story.stats.sent, story.stats.applied, story.stats.jumps))
-    imgui.text(string.format("Item box: changes sent %d, applied %d. Saves: told partner %d, saved with host %d.",
-        box.stats.sent, box.stats.applied, saves.stats.sent, saves.stats.made))
-    local stuck = ext.doors_fix and ext.doors_fix.poll() or 0
-    if stuck > 0 then
-        imgui.text_colored(string.format("%d door(s) here are held by a scene that isn't playing: they can't be pushed open.", stuck), 0xFF40C0FF)
-        if imgui.button("Free stuck doors") then ext.doors_fix.run() end
-    end
-    if imgui.button("Fix black screen") and ext.black_fix and not ext.chain_says_wait() then ext.black_fix() end -- (mod45)
-    if imgui.button("Write what holds me (stuck report)") and ext.stuck_report then
-        ext.later(function() ext.stuck_report("by hand") end)
-    end
-    if imgui.button("Unstick my controls") and ext.unlock_stuck_player and not ext.chain_says_wait() then
+-- what to press when something goes wrong: each with what it's for
+local function draw_fixes(st)
+    local wait = function() return ext.chain_says_wait() end
+    if big("Unstick my controls") and ext.unlock_stuck_player and not wait() then
         ext.later(ext.unlock_stuck_player)
         say("your controls: input locks let go")
     end
-    if me.go and imgui.tree_node("Recover a lost key item") then
-        imgui.text("Only for a key item lost to a disconnect. Type part of its name.")
-        if ext.key_list == nil then
-            if imgui.button("Load key item list") then ext.later(function() pcall(ext.load_key_list) end) end
-        else
-            local ch, txt = imgui.input_text("Search", ext.key_filter or "")
-            if ch then ext.key_filter = txt end
-            local f = (ext.key_filter or ""):lower()
-            local shown = 0
-            for _, k in ipairs(ext.key_list) do
-                if f == "" or k.low:find(f, 1, true) then
-                    shown = shown + 1
-                    if shown > 40 then imgui.text("... (type more to narrow it)") break end
-                    if imgui.button("Find##" .. k.id) then ext.later(function() pcall(ext.find_key, k.id) end) end
-                    imgui.same_line()
-                    if imgui.button("Give##" .. k.id) then ext.later(function() pcall(ext.give_key, k.id) end) end
-                    imgui.same_line()
-                    imgui.text(k.label .. "  (" .. k.id .. ")")
-                end
-            end
-            if shown == 0 then imgui.text("No key item matches.") end
+    hint("I can't move, but the menu opens.")
+    if big("Fix black screen") and ext.black_fix and not wait() then ext.black_fix() end -- (mod45)
+    hint("I hear the game but see nothing.")
+    if st.state == "in_lobby" then
+        if ext.story_force and st.is_host then
+            if big("Mission stuck: move it on one step (host)") and not wait() then ext.story_force() end -- (mod54)
+            hint("We did everything and nothing happens. Wait 30 s first.")
         end
-        imgui.tree_pop()
+        if big("Take my partner's story progress") and ext.check then
+            -- (mod17) the partner must be in the game, not still loading
+            say("story: %s", ext.check.request("take"))
+        end
+        hint("My partner is further on, or a scene didn't play for me.")
+        if ext.arms_ask and me.go then
+            if big("I'm missing weapons: give me the ones my partner has") then ext.arms_ask() end -- (mod58)
+        end
     end
-
-    imgui.separator()
-    local c, v = imgui.checkbox("Self test (see your own echo next to you)", loopback)
-    if c then ext.later(function() set_loopback(v) end) end
-    local changed = false
-    c, v = imgui.checkbox("Self test: echo faces you", cfg.loopback_face); if c then cfg.loopback_face, changed = v, true end
-    c, v = imgui.checkbox("Partner's muzzle flash and gun sounds", cfg.shot_fx); if c then cfg.shot_fx, changed = v, true end
-    c, v = imgui.checkbox("Partner's footsteps and body sounds", cfg.body_sounds); if c then cfg.body_sounds, changed = v, true end
-    c, v = imgui.checkbox("Share enemies (both players need it on)", cfg.enemy_sync); if c then cfg.enemy_sync, changed = v, true end
-    c, v = imgui.checkbox("Share doors and pickups", cfg.world_sync); if c then cfg.world_sync, changed = v, true end
-    c, v = imgui.checkbox("Share locks, puzzles and switches", cfg.gimmick_sync); if c then cfg.gimmick_sync, changed = v, true end
-    c, v = imgui.checkbox("Share crafting recipes", cfg.recipe_sync); if c then cfg.recipe_sync, changed = v, true end
-    c, v = imgui.checkbox("Down too long: come to next to your partner", cfg.respawn_at_partner); if c then cfg.respawn_at_partner, changed = v, true end
-    c, v = imgui.checkbox("Skip cutscenes together", cfg.skip_together); if c then cfg.skip_together, changed = v, true end
-    c, v = imgui.checkbox("Show your partner on the map and at the screen edge", cfg.partner_marker); if c then cfg.partner_marker, changed = v, true end
-    c, v = imgui.checkbox("Share what enemies drop", cfg.share_drops); if c then cfg.share_drops, changed = v, true end
-    c, v = imgui.checkbox("Share story progress (experimental)", cfg.story_sync); if c then cfg.story_sync, changed = v, true end
-    c, v = imgui.checkbox("Follow the host to new chapters (guest)", cfg.follow_host); if c then cfg.follow_host, changed = v, true end
-    c, v = imgui.checkbox("Join as a co-op playthrough from the main menu (guest; your saves untouched)", cfg.fresh_join); if c then cfg.fresh_join, changed = v, true end
-    c, v = imgui.checkbox("One item box for both players", cfg.box_sync); if c then cfg.box_sync, changed = v, true end
-    c, v = imgui.checkbox("Save when the host saves (guest; an autosave)", cfg.save_with_host); if c then cfg.save_with_host, changed = v, true end
-    c, v = imgui.checkbox("Safety autosave every 10 minutes (host; replaces the Auto slot, may save in the middle of a mission step)", cfg.host_autosave2 == true); if c then cfg.host_autosave2, changed = v, true end
-    c, v = imgui.checkbox("Go down instead of dying while your partner is with you", cfg.revive); if c then cfg.revive, changed = v, true end
-    c, v = imgui.checkbox("Ammo, healing and materials: each player picks up their own", cfg.pickups_for_both); if c then cfg.pickups_for_both, changed = v, true end
-    c, v = imgui.checkbox("Cutscenes: come to my partner and watch it together", cfg.cut_gather2 ~= false); if c then cfg.cut_gather2, changed = v, true end
-    c, v = imgui.checkbox("Enemies: the host runs them all (zombies by the guest won't chase the guest)", cfg.host_runs_all == true); if c then cfg.host_runs_all, changed = v, true end
-    c, v = imgui.checkbox("Name tags", cfg.nametags); if c then cfg.nametags, changed = v, true end
-    c, v = imgui.checkbox("Partner HUD card (top-right)", cfg.partner_hud); if c then cfg.partner_hud, changed = v, true end
-    c, v = imgui.checkbox("Join my friend's session by itself (at the main menu)", cfg.auto_join); if c then cfg.auto_join, changed = v, true end
-    c, v = imgui.checkbox("Host again by itself when I load a save (if I hosted in the last 24 hours)", cfg.auto_host); if c then cfg.auto_host, changed = v, true end
-    c, v = imgui.checkbox("Co-op lobby on Main Menu", cfg.title_coop_menu)
-    if c then
-        cfg.title_coop_menu, changed = v, true
-        if ext.lobby_refresh_menu then ext.later(ext.lobby_refresh_menu) end
+    imgui.spacing()
+    if me.go then
+        section("Recover a lost key item", function()
+            imgui.text("Only for a key item lost to a disconnect. Type part of its name.")
+            if ext.key_list == nil then
+                if imgui.button("Load key item list") then ext.later(function() pcall(ext.load_key_list) end) end
+            else
+                local ch, txt = imgui.input_text("Search", ext.key_filter or "")
+                if ch then ext.key_filter = txt end
+                local f = (ext.key_filter or ""):lower()
+                local shown = 0
+                for _, k in ipairs(ext.key_list) do
+                    if f == "" or k.low:find(f, 1, true) then
+                        shown = shown + 1
+                        if shown > 40 then imgui.text("... (type more to narrow it)") break end
+                        if imgui.button("Find##" .. k.id) then ext.later(function() pcall(ext.find_key, k.id) end) end
+                        imgui.same_line()
+                        if imgui.button("Give##" .. k.id) then ext.later(function() pcall(ext.give_key, k.id) end) end
+                        imgui.same_line()
+                        imgui.text(k.label .. "  (" .. k.id .. ")")
+                    end
+                end
+                if shown == 0 then imgui.text("No key item matches.") end
+            end
+        end)
     end
-    c, v = imgui.slider_int("Pose updates per second", cfg.send_hz, 5, 30); if c then cfg.send_hz, changed = v, true end
-    c, v = imgui.slider_float("Smoothing delay (s)", cfg.interp_delay, 0.05, 0.4); if c then cfg.interp_delay, changed = v, true end
-    if changed then save_cfg() end
+    if st.state == "in_lobby" then
+        if ext.cut then
+            section("Play a cutscene again (one that didn't play here)", function()
+                imgui.text("Newest first. Only this chapter. Play the one that was missing, once.")
+                local list = ext.cut.load_seen()
+                local shown = 0
+                for i = #list, 1, -1 do
+                    local e = list[i]
+                    -- (mod46) one from an earlier run may come after the loaded save: played, it breaks the story
+                    if e.chapter == me.chapter and (e.run == ext.cut.RUN or ext.cut.show_old) then
+                        shown = shown + 1
+                        if imgui.button("Play##cut" .. i) then ext.later(function() ext.cut_play_saved(e) end) end
+                        imgui.same_line()
+                        imgui.text(string.format("%s  %s  (seen by %s)", tostring(e.t), tostring(e.label), tostring(e.who)))
+                    end
+                end
+                if shown == 0 then imgui.text("None recorded in this chapter since you started the game.") end
+                local ch, v = imgui.checkbox("Older sessions too (a scene from later in the story breaks it)", ext.cut.show_old == true)
+                if ch then ext.cut.show_old = v end
+            end)
+        end
+        if me.go and ext.near_gimmicks then
+            section("Redo a lock/slot next to me (its scene never played)", function()
+                imgui.text("Stand right at the lock / slot. Lock it again, then use the item on it again.")
+                imgui.text_colored("Don't lock DOORS: only the slot / lock where the item goes. 'Open' undoes it.", 0xFF40C0FF)
+                if imgui.button("Look around me") then
+                    ext.later(function()
+                        local ok, l = pcall(ext.near_gimmicks)
+                        ext.near_list = ok and l or {}
+                        for _, e in ipairs(ext.near_list) do
+                            log.info(TAG .. string.format("near: %.1f m %s %s %s%s %s", e.dist, tostring(e.id), tostring(e.kind), tostring(e.name),
+                                e.door and " DOOR" or "", table.concat(e.fields, " ")))
+                        end
+                    end)
+                end
+                for i, e in ipairs(ext.near_list or {}) do
+                    if i > 15 then break end
+                    if imgui.button("Lock again##g" .. i) then ext.later(function() pcall(ext.relock_gimmick, e.gc) end) end
+                    imgui.same_line()
+                    if imgui.button("Open##g" .. i) then ext.later(function() pcall(ext.unlock_gimmick, e.gc) end) end
+                    imgui.same_line()
+                    imgui.text(string.format("%.1f m  %s%s  %s  %s  %s", e.dist, e.door and "[DOOR] " or "", tostring(e.name),
+                        tostring(e.id):sub(1, 8), tostring(e.kind), table.concat(e.fields, " ")))
+                end
+            end)
+        end
+    end
+end
 
-    if imgui.tree_node("Log") then
+local function draw_options()
+    section("Partner: look and sound", function()
+        option("Name tags", "nametags")
+        option("Partner HUD card (top-right)", "partner_hud")
+        option("Show your partner on the map and at the screen edge", "partner_marker")
+        option("Partner's muzzle flash and gun sounds", "shot_fx", function(v) if v then ext.gunfx.again() end end)
+        option("Partner's bullets: a short line to where they land", "shot_trail")
+        option("Partner's footsteps and body sounds", "body_sounds")
+    end)
+    section("Game rules", function()
+        option("Go down instead of dying while your partner is with you", "revive")
+        option("Down too long: come to next to your partner", "respawn_at_partner")
+        option("Ammo, healing and materials: each player picks up their own", "pickups_for_both")
+        option("Skip cutscenes together", "skip_together")
+        option("Cutscenes: come to my partner and watch it together", "cut_gather2")
+        option("Host runs all enemies (they won't chase the guest)", "host_runs_all")
+    end)
+    section("Joining and saving", function()
+        option("Join my friend's session by itself (at the main menu)", "auto_join")
+        option("Host again when I load a save (if I hosted in the last 24 h)", "auto_host")
+        option("Anyone with the ID can join", "public_lobby")
+        option("Follow the host to new chapters (guest)", "follow_host")
+        option("Load the host's world when I join (guest; my saves stay untouched)", "fresh_join")
+        option("Save when the host saves (guest; an autosave)", "save_with_host")
+        option("Autosave every 10 min (host; uses the Auto slot, can save mid-mission)", "host_autosave2")
+        option("Co-op lobby on Main Menu", "title_coop_menu", function()
+            if ext.lobby_refresh_menu then ext.later(ext.lobby_refresh_menu) end
+        end)
+    end)
+    if ext.charsel then
+        section("Control mode", function()
+            imgui.text("Control mode: " .. tostring(cfg.perspective))
+            if imgui.button("Story default##persp_auto") then
+                cfg.perspective = "auto" save_cfg()
+                ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
+            end
+            imgui.same_line()
+            if imgui.button("Third Person##persp_tps") then
+                cfg.perspective = "tps" save_cfg()
+                ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
+            end
+            imgui.same_line()
+            if imgui.button("First Person##persp_fps") then
+                cfg.perspective = "fps" save_cfg()
+                ext.later(function() if me.go and ext.apply_perspective then ext.apply_perspective(true) end end)
+            end
+        end)
+        if cfg.char_swap then -- (off, the choice does nothing: see cfg)
+            section("Character", function()
+                local cs = ext.charsel
+                local cur_label = me.kind == "cp_A000" and "Leon" or me.kind == "cp_A100" and "Grace" or (me.kind ~= "" and me.kind or "-")
+                imgui.text("Character: " .. cur_label .. "   (choice: " .. tostring(cfg.char_pref) .. ")")
+                if imgui.button("Story default##char_auto") then
+                    cfg.char_pref = "auto" save_cfg()
+                    if me.go then cs.request("auto") end
+                end
+                imgui.same_line()
+                if imgui.button("Leon##char_leon") then
+                    cfg.char_pref = "cp_A000" save_cfg()
+                    if me.go then cs.request("cp_A000") end
+                end
+                imgui.same_line()
+                if imgui.button("Grace##char_grace") then
+                    cfg.char_pref = "cp_A100" save_cfg()
+                    if me.go then cs.request("cp_A100") end
+                end
+                if cs.is_swapped and cs.is_swapped() then
+                    imgui.text_colored("Non-story character active: story saves are blocked. Click 'Story default' to restore & save.", 0xFF40C0FF)
+                elseif cs.status ~= "" then
+                    imgui.text(cs.status)
+                end
+            end)
+        end
+    end
+end
+
+local function draw_details(st)
+    imgui.text("You: " .. net.my_name() .. "   player: " .. (me.kind ~= "" and me.kind or "-") .. "   area: " .. (me.chapter ~= "" and me.chapter or "-"))
+    local rnames = { [100] = "OK", [3] = "Connecting...", [2] = "Waiting...", [-10] = "Retrying", [-101] = "Failed", [-102] = "Offline" }
+    if st.relay_avail and st.relay_avail ~= 0 then imgui.text("Steam relay: " .. (rnames[st.relay_avail] or tostring(st.relay_avail))) end
+    if st.state == "in_lobby" then
+        if not st.direct then
+            imgui.text("Lobby " .. tostring(st.lobby))
+            imgui.same_line()
+            if imgui.button("Copy lobby ID") then
+                sdk.copy_to_clipboard(st.lobby)
+                say("lobby ID %s copied", st.lobby)
+            end
+        end
+        for _, p in pairs(peers) do
+            imgui.text(string.format("%s: area %s, %s", p.name, tostring(p.chapter), p.puppet and p.puppet.state or "waiting for look"))
+        end
+        local cnames = { [0] = "Idle", [1] = "Connecting", [2] = "FindingRoute", [3] = "Connected", [4] = "ClosedByPeer", [5] = "Problem" }
+        for _, m in ipairs(st.members or {}) do
+            if m.id ~= st.me then
+                local cs = m.conn_state or 0
+                local p2p = cs == 3 and string.format("Connected (%s, %d ms)", m.relayed and "relayed" or "direct", m.ping or -1)
+                    or ((cnames[cs] or tostring(cs)) .. ((m.conn_end and m.conn_end ~= 0) and (" end=" .. m.conn_end) or ""))
+                imgui.text("P2P (" .. (m.name ~= "" and m.name or m.id) .. "): " .. p2p)
+            end
+        end
+        if (st.send_fail or 0) > 0 then
+            imgui.text_colored(string.format("Steam send errors: %d (last EResult %d)", st.send_fail, st.last_send_err or 0), 0xFF6080FF)
+        end
+    end
+    if imgui.button("Check sync with partner") and ext.check then say("sync check: %s", ext.check.request("by hand")) end
+    imgui.same_line()
+    if imgui.button("Write what holds me (stuck report)") and ext.stuck_report then
+        ext.later(function() ext.stuck_report("by hand") end)
+    end
+    section("Counters", function()
+        imgui.text(string.format("net: out %.1f kbit/s, in %.1f kbit/s", stats.tx_kbps, stats.rx_kbps))
+        if foes.active then
+            imgui.text(string.format("Shared enemies: you run %d, your partner runs %d. Hits sent %d, received %d. Handovers %d.",
+                foes.stats.owned, foes.stats.puppets, foes.stats.dmg_sent, foes.stats.dmg_applied, foes.stats.handovers))
+        end
+        imgui.text(string.format("Doors: sent %d, opened for partner %d. Pickups: sent %d, removed %d.",
+            world.stats.doors_sent, world.stats.doors_applied, world.stats.items_sent, world.stats.items_applied))
+        imgui.text(string.format("Locks, puzzles, switches: sent %d, applied %d. Keys / items used: sent %d, replayed %d.",
+            gim.stats.sent, gim.stats.applied, gim.stats.live_sent, gim.stats.live_applied))
+        imgui.text(string.format("Story steps: sent %d, applied %d. Chapter jumps %d.", story.stats.sent, story.stats.applied, story.stats.jumps))
+        imgui.text(string.format("Item box: changes sent %d, applied %d. Saves: told partner %d, saved with host %d.",
+            box.stats.sent, box.stats.applied, saves.stats.sent, saves.stats.made))
+    end)
+    section("Sharing (leave it all on)", function()
+        option("Share enemies (both players need it on)", "enemy_sync")
+        option("Share doors and pickups", "world_sync")
+        option("Share locks, puzzles and switches", "gimmick_sync")
+        option("Share story progress", "story_sync")
+        option("Share crafting recipes", "recipe_sync")
+        option("Share what enemies drop", "share_drops")
+        option("One item box for both players", "box_sync")
+    end)
+    section("Connection tuning", function()
+        local changed, c, v = false, nil, nil
+        c, v = imgui.slider_int("Pose updates per second", cfg.send_hz, 5, 30); if c then cfg.send_hz, changed = v, true end
+        c, v = imgui.slider_float("Smoothing delay (s)", cfg.interp_delay, 0.05, 0.4); if c then cfg.interp_delay, changed = v, true end
+        if changed then save_cfg() end
+    end)
+    section("Log", function()
         for _, l in ipairs(recent_log) do imgui.text(l) end
-        imgui.tree_pop()
+    end)
+end
+
+local PAGES = { "Play", "Fix", "Options", "More" }
+
+local function draw_all()
+    if net == nil then
+        imgui.text_colored("re9coop_net.dll is missing from reframework/plugins.", RED)
+        return
     end
-    imgui.tree_pop()
+    local st = session.status or net.status()
+    if not st.steam and not st.direct then
+        imgui.text_colored("Steam isn't ready: " .. tostring(st.error) .. " (a direct connection works without it)", RED)
+    elseif (st.error or "") ~= "" then
+        imgui.text_colored(st.error, RED)
+    end
+    if st.state == "in_lobby" then
+        imgui.text_colored(st.is_host and "In a session: you are the host" or "In a session: you are a guest", GREEN)
+    elseif st.state == "creating" or st.state == "joining" then
+        imgui.text_colored(st.state == "creating" and "Creating the session..." or "Joining...", YELLOW)
+    else
+        imgui.text_colored("Not in a session", GREY)
+    end
+    local w = math.max(40, math.floor((imgui.get_window_size().x - 32 - 8 * 3) / 4))
+    for i, name in ipairs(PAGES) do
+        if i > 1 then imgui.same_line() end
+        local on = (ui.page or "Play") == name
+        if on then
+            imgui.push_style_color(21, Vector4f.new(0.70, 0.16, 0.14, 1.0)) -- (ImGuiCol_Button)
+            imgui.push_style_color(22, Vector4f.new(0.80, 0.22, 0.18, 1.0)) -- (hovered)
+        end
+        local ok, hit = pcall(big, (on and "[ " .. name .. " ]" or name) .. "##page" .. i, w)
+        if on then imgui.pop_style_color(2) end
+        if ok and hit then ui.page = name end
+    end
+    imgui.separator()
+    -- whatever the page: it's in the way right now
+    local stuck = ext.doors_fix and ext.doors_fix.poll() or 0
+    if stuck > 0 then
+        imgui.text_colored(string.format("%d door(s) here are held by a scene that isn't playing.", stuck), YELLOW)
+        if big("Free stuck doors") then ext.doors_fix.run() end
+    end
+    local page = ui.page or "Play"
+    if page == "Fix" then draw_fixes(st)
+    elseif page == "Options" then draw_options()
+    elseif page == "More" then draw_details(st)
+    elseif st.state == "in_lobby" then draw_session(st)
+    elseif st.state ~= "creating" and st.state ~= "joining" then draw_join() end
+    -- what the last button did
+    if recent_log[1] and page ~= "More" then
+        imgui.separator()
+        hint(recent_log[1])
+    end
+end
+
+local function menu_error(err)
+    if ui.err == tostring(err) then return end
+    ui.err = tostring(err)
+    log.warn(TAG .. "menu: " .. ui.err)
+end
+
+local function draw_window()
+    local scr = imgui.get_display_size()
+    local lh = line_h()
+    local w, h = math.min(lh * 34, scr.x * 0.9), math.min(lh * 36, scr.y * 0.85)
+    imgui.set_next_window_size(Vector2f.new(w, h), 4) -- (4: only the first time; moved or resized, it stays so)
+    imgui.set_next_window_pos(Vector2f.new(math.max(0, scr.x - w - 40), scr.y * 0.08), 4)
+    local vars = 0
+    pcall(function()
+        local V = imgui.ImGuiStyleVar
+        for _, x in ipairs({ { V.WindowRounding, 8.0 }, { V.FrameRounding, 5.0 }, { V.ItemSpacing, Vector2f.new(8, 7) } }) do
+            if x[1] then imgui.push_style_var(x[1], x[2]) vars = vars + 1 end
+        end
+    end)
+    -- (the X makes it answer false for a window that was begun all the same: it's ended either way)
+    local began, open = pcall(imgui.begin_window, "RE9 Co-op v" .. VERSION .. "###re9coop", true, 0)
+    local ok, err = false, open
+    if began then
+        ok, err = pcall(draw_all)
+        imgui.end_window()
+    end
+    if vars > 0 then imgui.pop_style_var(vars) end
+    if not began then error(open, 0) end
+    if not ok then menu_error(err) end
+    if not open then ui.closed = true end
+end
+
+re.on_frame(function()
+    if ui.closed or ui.inline or not reframework:is_drawing_ui() then return end
+    local ok, err = pcall(draw_window)
+    if not ok then -- can't have a window here: inside REFramework's menu, as before
+        ui.inline = true
+        menu_error(err)
+    end
 end)
+
+re.on_draw_ui(function()
+    section("RE9 Co-op (online) v" .. VERSION, function()
+        if ui.inline then draw_all() return end
+        if imgui.button(ui.closed and "Open the co-op window" or "Close the co-op window") then ui.closed = not ui.closed end
+    end)
+end)
+end
 
 if net == nil then
     log.warn(TAG .. "re9coop_net.dll not loaded; co-op is off")
