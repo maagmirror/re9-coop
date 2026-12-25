@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod68" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod69" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -9844,6 +9844,100 @@ ext.sync_weapons = function()
     return n
 end
 
+-- (mod69) The weapon wheel (and the scroll through it) shows only weapons with a shortcut slot. The game gives one on a
+-- pickup; a weapon the mod put in the bag (the kit, the partner's, the story's) had none and couldn't be scrolled to.
+-- Each weapon in hand without one gets a free slot, once: a slot the player empties stays empty (all: by hand).
+-- A weapon still with no weapon object behind it 5 s later gets it too. Inside the game's GUI update.
+local SLOT_ORDER = { "Equip_Up", "Equip_Right", "Equip_Down", "Equip_Left", "Equip_Up2", "Equip_Right2", "Equip_Down2", "Equip_Left2" }
+ext.wheel_fix = function(all)
+    if me.go == nil then return end
+    local eq = me.go:call("getComponent(System.Type)", sdk.typeof("app.PlayerEquipment"))
+    local inv = eq and eq:get_field("_Inventory")
+    if inv == nil then return end
+    local user = ext.hand_user()
+    local W = ext.wheel or { given = {} }
+    ext.wheel = W
+    local function slots() -- slot -> position of its panel, and back; nil: couldn't be read
+        local by, of = {}, {}
+        for _, n in ipairs(SLOT_ORDER) do
+            local ok, st = pcall(inv.call, inv, "getShortcutPanelState", static_of(T_SHORTCUT, n), false)
+            if not ok then return nil end
+            local pos = position_of(st)
+            if pos then by[n], of[pos] = pos, n end
+        end
+        return by, of
+    end
+    local by, of = slots()
+    if by == nil then
+        if not W.failed then W.failed = true ext.dbg("wheel: the slots can't be read") end
+        return
+    end
+    local list, sig = {}, {}
+    for _, st in ipairs(elements(inv:call("getPanelStates")) or {}) do
+        local pos, id = position_of(st), st:call("get_ItemID")
+        local name = id and id:get_field("_Name")
+        if pos and name and fresh.cat_of(name) == "Weapon" then
+            list[#list + 1] = { name = name, pos = pos, key = st:call("get_Key") }
+            sig[#sig + 1] = name .. "=" .. (of[pos] or "none")
+        end
+    end
+    sig = user .. ": " .. table.concat(sig, ", ")
+    if sig ~= W.sig then W.sig = sig ext.dbg("wheel: %s", sig) end
+    local n, full = 0, nil
+    for _, x in ipairs(list) do
+        local k = user .. " " .. x.name
+        if of[x.pos] then
+            W.given[k] = true
+        elseif all or not W.given[k] then
+            local done = false
+            for _, slot in ipairs(SLOT_ORDER) do
+                if by[slot] == nil then
+                    local before = by
+                    pcall(inv.call, inv, "setShortcut", x.key, static_of(T_SHORTCUT, slot), false)
+                    by, of = slots()
+                    if by == nil then return end
+                    -- a big weapon may take two slots: one that had its own keeps it
+                    local pushed = false
+                    for s, pos in pairs(before) do
+                        if of[pos] == nil then
+                            pushed = true
+                            for _, y in ipairs(list) do
+                                if y.pos == pos then pcall(inv.call, inv, "setShortcut", y.key, static_of(T_SHORTCUT, s), false) end
+                            end
+                        end
+                    end
+                    if pushed then
+                        by, of = slots()
+                        if by == nil then return end
+                    end
+                    if of[x.pos] then
+                        done, n = true, n + 1
+                        ext.dbg("wheel: %s -> %s", x.name, of[x.pos])
+                        break
+                    end
+                end
+            end
+            W.given[k] = true -- tried
+            if not done then full = x.name end
+        end
+    end
+    if n > 0 then say("%d weapon(s) had no place in the weapon wheel: added", n) end
+    if full then say("no free place in the weapon wheel for %s: give it one in the inventory (Shortcut)", full) end
+    if all and n == 0 and full == nil then say("weapon wheel: every weapon in your bag has its place") end
+end
+ext.wheel_tick = function(t)
+    if fresh.title then ext.wheel = nil end -- another save may be loaded from there
+    if t < (ext.wheel_t or 0) then return end
+    ext.wheel_t = t + 5
+    if me.go == nil or not world_shared() or t - (me.loaded_at or 0) < 10 or fresh.phase == "await_kit" then return end
+    if (ext.settled and not ext.settled()) or in_cutscene() or me.down or me.dead then return end
+    ext.try("weapon wheel error", ext.wheel_fix)
+    -- what's in the bag changed (or we loaded): its weapon objects, once the game had its time to make them
+    local sig = tostring(me.loaded_at) .. (ext.wheel and ext.wheel.sig or "")
+    if sig ~= ext.wheel_seen then ext.wheel_seen, ext.wheel_check = sig, true
+    elseif ext.wheel_check then ext.wheel_check = nil pcall(ext.sync_weapons) end
+end
+
 -- make our hands hold exactly that (inside the game's GUI update)
 -- (mod58) names of what an inventory holds (and the item box with it)
 fresh.names_in = function(inv, with_box)
@@ -10101,6 +10195,7 @@ ext.keys_gui = function()
     sh.next = t + 1
     pcall(ext.inv_log)
     pcall(ext.lost_tick, t)
+    pcall(ext.wheel_tick, t) -- (mod69)
     -- (mod43) the baseline goes while not shared: keys picked up alone were sent on coming back, into the
     -- partner's hands without the pickup (the scene never started)
     if me.go == nil or not world_shared() then sh.base = nil return end
@@ -15277,6 +15372,10 @@ local function draw_fixes(st)
     hint("I hear the game but see nothing.")
     if me.go and big("My flashlight doesn't turn on") then ext.later(function() ext.torch_fix("by hand") end) end -- (mod63)
     hint("Press it, then switch the flashlight on as usual.")
+    if me.go and big("A weapon I carry isn't in the weapon wheel") then -- (mod69)
+        ext.later(function() pcall(ext.sync_weapons) ext.try("weapon wheel error", ext.wheel_fix, true) end)
+    end
+    hint("It's done by itself; this is for one you took out of the wheel.")
     if st.state == "in_lobby" then
         if ext.story_force and st.is_host then
             if big("Mission stuck: move it on one step (host)") and not wait() then ext.story_force() end -- (mod54)
