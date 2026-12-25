@@ -160,7 +160,12 @@
 >   - El botón de armas ahora trae también linterna y tamaño del bolso.
 >   - El log anota las acciones de la historia que dan o sacan objetos y luz.
 > - **mod65:** corregido un error de mod63 que impedía cargar el script al abrir el juego (`attempt to index a nil value (global 'ext')`).
-> - **Versión:** `0.17.2-mod65`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **mod66:**
+>   - **Leon gimiendo sin parar / Endless moaning:** los sonidos del cuerpo del compañero vuelven a ir pegados a su copia, así el "parar" del juego los alcanza. También se envían los cortes de sonido, y se callan todos al esconderla, alejarse o destruirla.
+>   - **Puzzles y puertas se arreglan solos / Puzzles and doors fix themselves:** lo que está hecho en un juego y en el otro no, se completa en el otro, sea host o invitado (unos 8 a 30 s después de hacerlo, y cada 90 s). Antes el host le mandaba su estado viejo al invitado y le deshacía lo hecho.
+>   - Un cambio de un puzzle que todavía no está cargado en tu juego (estás lejos) ya no se pierde: se aplica al llegar. Y al cargarse, su estado inicial ya no pisa lo que hizo el compañero.
+>   - "Lock again" y "Open" ahora valen en los dos juegos (antes solo en el tuyo).
+> - **Versión:** `0.17.2-mod66`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod65" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod66" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -448,7 +448,7 @@ local MSG_STORY = 21
 local MSG = { BOX = 22, SAVE = 23, GIMMICK_TRIGGER = 24, REVIVE = 25, RESCUE = 26, RECIPES = 27,
     CUTSCENE = 28, LOADED = 29, STORY_FWD = 30, DROP = 31, DROP_TAKEN = 32, PLAY_REQ = 33, PLAY = 34, KIT = 35, WORLD = 36, CHECK_REQ = 37, CHECK = 38,
     BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46,
-    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49, FLOWS = 50, FIRE = 51, IMPACT = 52, AWAY = 53, ARMS = 54, GUNS = 55 }
+    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49, FLOWS = 50, FIRE = 51, IMPACT = 52, AWAY = 53, ARMS = 54, GUNS = 55, BODY_STOP = 56 }
 local FLAG_CUTSCENE = 64
 local FLAG_DOWN, FLAG_GRABBED = 128, 256
 -- 512 (written as a number where used: the main chunk is at its 200 locals): off the ground, falling or
@@ -814,6 +814,7 @@ local rig_enable -- below, with the lights
 function Puppet:set_visible(v)
     if self.state ~= "ready" or self.visible == v then return end
     self.visible = v
+    if not v and me.silence then pcall(me.silence, self) end -- (mod66)
     self.root:call("set_DrawSelf", v)
     for _, go in ipairs(self.parts) do go:call("set_DrawSelf", v) end
     if self.weapon then self.weapon:call("set_DrawSelf", v and self.weapon_mesh ~= "") end
@@ -1108,6 +1109,7 @@ function Puppet:head_position()
 end
 
 function Puppet:destroy()
+    if me.silence then pcall(me.silence, self) end -- (mod66) before its GameObject goes
     self.jmap, self.j_root, self.j_hip, self.weapon_meshc, self.jnames = nil, nil, nil, nil, nil
     self.wj, self.wj_rest, self.wj_set, self.wj_mesh = nil, nil, nil, nil
     if self.muzzle then destroy_go(self.muzzle.go) end
@@ -1287,8 +1289,70 @@ sdk.hook(sdk.find_type_definition("soundlib.SoundContainer"):get_method(
     local id = ri:get_field("_TriggerId")
     local sh = me.shot
     if id and sh and sh.id == id & 0xFFFFFFFF and os.clock() - sh.t < 0.4 then me.shot_kind = 1 return end -- (mod57)
-    if id then fx_out[#fx_out + 1] = string.pack("<BI4", MSG.BODY_SOUND, id & 0xFFFFFFFF) end
+    if id then
+        id = id & 0xFFFFFFFF
+        me.body_sent[id] = true
+        fx_out[#fx_out + 1] = string.pack("<BI4", MSG.BODY_SOUND, id)
+    end
 end, nil)
+
+-- (mod66) Sounds that go on until they're told to stop (breathing, moaning when hurt). Since mod2 the partner's
+-- body sounds were played at a point in the world, attached to nothing: the game's stop goes by the object the
+-- sound was started on, so it never reached them and the partner's Leon moaned for good. They're attached to
+-- the copy again; our game's own stops are sent as well; and all of a copy's sounds are stopped before it's
+-- destroyed or hidden (what the detached sounds were for: none may follow a freed object).
+me.body_sent = {} -- the body sounds sent and not stopped since
+me.stop_m = nil   -- stopTriggered(trigger, source object, ...): { m = method, types = its parameters }
+do
+    local plain = { ["System.UInt32"] = 0, ["System.Int32"] = 0, ["System.Single"] = 0.0, ["System.Boolean"] = false }
+    local seen = {}
+    for _, m in ipairs(sdk.find_type_definition("soundlib.SoundContainer"):get_methods()) do
+        local name = m:get_name()
+        if name == "stopTriggered" or name == "stopAll" then
+            pcall(function()
+                local types = {}
+                for i, pt in ipairs(m:get_param_types()) do types[i] = pt:get_full_name() end
+                seen[#seen + 1] = name .. "(" .. table.concat(types, ", ") .. ")"
+                local by_id = name == "stopTriggered"
+                if by_id and types[1] ~= "System.UInt32" then return end
+                if by_id and types[2] == "via.GameObject" then
+                    local ok = true
+                    for i = 3, #types do ok = ok and (plain[types[i]] ~= nil or types[i] == "via.GameObject") end
+                    if ok and (me.stop_m == nil or #types < #me.stop_m.types) then me.stop_m = { m = m, types = types } end
+                end
+                local go_arg = by_id and types[2] == "via.GameObject" and 4 or not by_id and types[1] == "via.GameObject" and 3 or nil
+                sdk.hook(m, function(args)
+                    if fx_replaying or me.sc_addr == 0 or sdk.to_int64(args[2]) ~= me.sc_addr or next(me.body_sent) == nil then return end
+                    local src = go_arg and sdk.to_int64(args[go_arg]) or 0
+                    if src ~= 0 and src ~= me.go_addr then return end
+                    local id = by_id and (sdk.to_int64(args[3]) & 0xFFFFFFFF) or 0
+                    if by_id and not me.body_sent[id] then return end
+                    if by_id then me.body_sent[id] = nil else me.body_sent = {} end
+                    fx_out[#fx_out + 1] = string.pack("<BI4", MSG.BODY_STOP, id) -- (never dropped for a full list)
+                end, nil)
+            end)
+        end
+    end
+    log.info(TAG .. "sound stops: " .. table.concat(seen, "; ") .. (me.stop_m and "" or " (none usable for one object)"))
+    me.stop_one = function(pup, id)
+        local s = me.stop_m
+        if s == nil then return end
+        local a = {}
+        for i = 3, #s.types do a[i - 2] = plain[s.types[i]] end -- (a GameObject among them stays nil)
+        fx_replaying = true
+        pcall(s.m.call, s.m, pup.snd_sc, id, pup.root, table.unpack(a, 1, #s.types - 2))
+        fx_replaying = false
+    end
+end
+me.silence = function(pup)
+    local snd = pup.snd
+    pup.snd = nil
+    if snd == nil or next(snd) == nil or pup.root == nil or pup.snd_sc == nil then return end
+    -- after a load the container may be gone with the old scene
+    local ok, alive = pcall(function() return pup.snd_sc:call("get_Valid") and pup.root:call("get_Valid") end)
+    if not ok or alive ~= true then return end
+    for id in pairs(snd) do me.stop_one(pup, id) end
+end
 
 -- Played through our own player's sound container (the same character: the same trigger list) with the
 -- partner's copy as the source object, the way the game starts our own: the trigger's joint (a foot, a
@@ -1310,14 +1374,24 @@ end
 me.play_body_sound = function(p, id)
     local pup = p.puppet
     if not cfg.body_sounds or pup == nil or pup.state ~= "ready" or not pup.visible or me.player_sc == nil then return end
-    if me.partner_far(pup) then return end
-    -- (modified build) played at the copy's place, not attached to the copy's GameObject: attached, a sound
-    -- still playing when the copy was destroyed (a load, the partner leaving, a new look) followed a freed object
-    local okp, pos = pcall(function() return pup.root:call("get_Transform"):call("get_Position") end)
-    if not okp or pos == nil then return end
+    if me.partner_far(pup) then me.silence(pup) return end
+    if pup.snd == nil or pup.snd_sc ~= me.player_sc then
+        me.silence(pup)
+        pup.snd, pup.snd_sc = {}, me.player_sc
+    end
+    pup.snd[id] = true
     fx_replaying = true
-    pcall(M_SND_AT.call, M_SND_AT, me.player_sc, id, pos, nil, 0xFFFFFFFF, 1, nil, nil, nil, nil)
+    pcall(M_SND_FULL.call, M_SND_FULL, me.player_sc, id, pup.root, nil, 0xFFFFFFFF, false, 0, 1, nil, nil, nil, nil)
     fx_replaying = false
+end
+me.stop_body_sound = function(p, id)
+    local pup = p.puppet
+    if pup == nil or pup.snd == nil or pup.root == nil then return end
+    if id == 0 then me.silence(pup) return end
+    if pup.snd[id] then
+        pup.snd[id] = nil
+        me.stop_one(pup, id)
+    end
 end
 
 -- Played through our own gun's sound container (it has the gun sound banks loaded), placed at the
@@ -1983,6 +2057,9 @@ local function on_ctrl(from, data)
     elseif kind == MSG.BODY_SOUND then
         local _, id = string.unpack("<BI4", data)
         me.play_body_sound(p, id)
+    elseif kind == MSG.BODY_STOP then
+        local _, id = string.unpack("<BI4", data)
+        me.stop_body_sound(p, id)
     elseif kind == MSG_REQ_APPEAR then
         if from ~= LOOPBACK_ID then announce(from) end
     elseif kind == MSG_PING then
@@ -5056,6 +5133,9 @@ gim = {
     sent_at = {},         -- context id -> last send time (rate limit)
     applied_at = {},      -- context id -> when we applied the partner's state (our game's rewrite isn't news)
     hold = {},            -- context id -> until when the partner's data for it waits (a lock taking an unlock)
+    -- (mod66) context id -> how many fields it had; its progress; true: it went back on purpose here;
+    -- true: its state is the partner's; the partner's state taken by the sync check, and how often
+    shape = {}, prog = {}, back = {}, theirs = {}, took = {},
     cursor = 1, contexts = nil, contexts_t = 0, chapter = "",
     full_pending = nil,   -- list of context ids still to send in the initial full sync (lobby owner)
     full_done_for = nil,  -- peer id we did the full sync for
@@ -5219,6 +5299,7 @@ ext.unlock_gimmick = function(gc)
         if lk then lk:set_field("_IsCurrLock", false) end
     end)
     if id then gim.applied_at[id] = now() end
+    gim.by_hand(id, gc, false)
     say("opened %s again (save and load if it still doesn't open)", tostring(id))
 end
 
@@ -5246,13 +5327,47 @@ ext.relock_gimmick = function(gc)
         if lk then lk:set_field("_IsCurrLock", true) end
     end)
     if id then gim.applied_at[id] = now() end
+    gim.by_hand(id, gc, true)
     say("put %s back to locked: save, load that save, then use the item on it again", tostring(id))
 end
 
+-- full: true (1), a whole state (joining, a repair); 2, it went back on purpose (by itself in the host's game, or
+-- "Lock again"): only then a finished one is undone in the partner's game (mod66)
 local function pack_gimmick(id, entries, full)
-    local t = { string.pack("<Bs1s1BH", MSG_GIMMICK, me.chapter, id, full and 1 or 0, #entries) }
+    local t = { string.pack("<Bs1s1BH", MSG_GIMMICK, me.chapter, id, full == 2 and 2 or full and 1 or 0, #entries) }
     for _, e in ipairs(entries) do t[#t + 1] = string.pack("<s1s1Bi8", e[1], e[2], e[3], e[4]) end
     return table.concat(t)
+end
+
+-- (mod66) How far a gimmick has got: the fields that only go one way (done, interacted, unlocks, not locked).
+gim.no_undo = { _IsLock = "up", _IsDone = "down", _IsInteracted = "down", _UnlockCount = "down" }
+gim.personal = LOCAL_GIMMICK_STRUCTS
+gim.progress = function(entries)
+    local p = {}
+    for _, e in ipairs(entries) do
+        local way = gim.no_undo[e[2]]
+        if way then p[e[1] .. "." .. e[2]] = way == "up" and -e[4] or e[4] end
+    end
+    return p
+end
+gim.behind = function(a, b) -- a is short of b in something
+    for k, v in pairs(b) do if a[k] ~= nil and a[k] < v then return true end end
+    return false
+end
+gim.mark = function(id, entries, sig)
+    gim.sig[id], gim.shape[id], gim.prog[id] = sig, #entries, gim.progress(entries)
+end
+-- a state set by hand from the menu ("Lock again", "Open"): the partner's game too. It was only done here.
+gim.by_hand = function(id, gc, back)
+    if id == nil then return end
+    gim.back[id] = back or nil
+    gim.theirs[id] = nil
+    local ok, entries, sig = pcall(gimmick_state, gc)
+    if not ok then return end
+    gim.mark(id, entries, sig)
+    if world_shared() and cfg.gimmick_sync and #entries > 0 then
+        gim.out[#gim.out + 1] = pack_gimmick(id, entries, back and 2 or false)
+    end
 end
 
 local function gimmick_scan(t_now)
@@ -5268,23 +5383,38 @@ local function gimmick_scan(t_now)
             local ok, entries, sig = pcall(gimmick_state, gc)
             if ok then
                 local old = gim.sig[id]
-                gim.sig[id] = sig
-                -- a gimmick that is running here rewrites its data from its own state right after we
-                -- restore the partner's; that is not a change of ours, so it isn't sent back
-                local echo = t_now - (gim.applied_at[id] or -10) < 3
-                local personal = false
-                for _, e in ipairs(entries) do if LOCAL_GIMMICK_STRUCTS[e[1]] then personal = true break end end
-                if old ~= nil and old ~= sig and not echo and not personal and #entries > 0 then
-                    if t_now - (gim.sent_at[id] or -10) > 0.5 and #gim.out < 64 then
-                        gim.sent_at[id] = t_now
-                        gim.out[#gim.out + 1] = pack_gimmick(id, entries, false)
-                    else
-                        -- (modified build) not sent yet (twice in 0.5 s, or a full queue): kept as unsent so a
-                        -- later pass sends it. It was dropped for good: leaving a puzzle changes it a few
-                        -- times in a few frames, and the partner's copy stayed on the in-between state
-                        -- ("in use", half done) and bugged them.
-                        gim.sig[id] = old
+                if old ~= sig then
+                    local keep = false -- true: not sent yet, a later pass sends it
+                    -- a gimmick that is running here rewrites its data from its own state right after we
+                    -- restore the partner's; that is not a change of ours, so it isn't sent back
+                    local echo = t_now - (gim.applied_at[id] or -10) < 3
+                    -- (mod66) more or fewer fields: its object was just loaded (or put away) as we came near.
+                    -- That was sent as a change of ours, its starting state over the partner's solved puzzle.
+                    local reshaped = gim.shape[id] ~= #entries
+                    local personal = false
+                    for _, e in ipairs(entries) do if LOCAL_GIMMICK_STRUCTS[e[1]] then personal = true break end end
+                    if old ~= nil and not echo and not reshaped and not personal and #entries > 0 then
+                        local was, is = gim.prog[id] or {}, gim.progress(entries)
+                        local back, on = gim.behind(is, was), gim.behind(was, is)
+                        local st = session.status
+                        if back and gim.theirs[id] and t_now - (ext.own_interact_t or -100) > 10 then
+                            -- (mod66) our game dropped what the partner had done here: no news for them (it
+                            -- undid theirs). The sync check brings it back.
+                            ext.dbg("gimmick %s went back here from the partner's state: not sent", id:sub(1, 8))
+                        elseif t_now - (gim.sent_at[id] or -10) > 0.5 and #gim.out < 64 then
+                            gim.sent_at[id] = t_now
+                            if back then gim.back[id] = true elseif on then gim.back[id], gim.theirs[id] = nil, nil end
+                            if on then gim.moved_t = t_now end -- see ext.check_late
+                            gim.out[#gim.out + 1] = pack_gimmick(id, entries, back and st and st.is_host and 2 or false)
+                        else
+                            -- (modified build) not sent yet (twice in 0.5 s, or a full queue): kept as unsent so a
+                            -- later pass sends it. It was dropped for good: leaving a puzzle changes it a few
+                            -- times in a few frames, and the partner's copy stayed on the in-between state
+                            -- ("in use", half done) and bugged them.
+                            keep = true
+                        end
                     end
+                    if not keep then gim.mark(id, entries, sig) end
                 end
             end
         end
@@ -5292,12 +5422,12 @@ local function gimmick_scan(t_now)
 end
 
 
--- what a guest's game may not do to the host's: lock again, undo, take back keys. A guest's gimmick that
+-- What a partner's game may not do to ours: lock again, undo, take back keys (gim.no_undo). A gimmick that
 -- starts from its own (earlier) data sends that data as a change; the host's open locks and doors went
--- shut and stayed so in the host's save
-local GIMMICK_NO_UNDO = { _IsLock = "up", _IsDone = "down", _IsInteracted = "down", _UnlockCount = "down" }
-
-local function apply_gimmick(data, guest)
+-- shut and stayed so in the host's save. (mod66) The same for the guest's: the host's older state undid, with
+-- each sync check, the puzzles and doors the guest had done. opts (from the queue): late, it waited for
+-- the gimmick to load here; take, a repair with the partner's state.
+local function apply_gimmick(data, guest, opts)
     local _, chapter, id, full, n, pos = string.unpack("<Bs1s1BH", data)
     if chapter ~= me.chapter then return end
     if (gim.hold[id] or 0) > now() then return "held" end
@@ -5317,11 +5447,24 @@ local function apply_gimmick(data, guest)
     -- (mod12) not loaded here (the partner is in another area): kept and applied when it loads. It was
     -- dropped: a door the partner unlocked with a key stayed locked here when we got there.
     if gc == nil then return "absent", id end
+    opts = opts or {}
+    -- (0 is true in Lua: "not full" never was, so the host's live changes undid the guest's)
+    local protect = full ~= 2 and (guest or full == 0 or opts.late or opts.take
+        or now() - (me.loaded_at or 0) > 90) -- a whole state undoes only right after our load (joining)
     local is_door_ctx = world.doors[id] ~= nil or want["app.structure.GmDoorData"] ~= nil
         or want["app.structure.GmDoubleDoorData"] ~= nil or want["app.structure.GmSlideDoorData"] ~= nil
     local sdc = gc:call("get_SDC")
     local list = sdc and sdc:get_field("_Structures")
     local count = list and list:call("get_Count") or 0
+    -- (mod66) known, but its object isn't loaded here (we're far): its data has no fields yet to write to. The
+    -- partner's change was lost without a word, and the puzzle was undone for us when we got there.
+    local missing = 0
+    for tname in pairs(want) do missing = missing + 1 end
+    for i = 0, count - 1 do
+        local x = list:call("get_Item", i)
+        if x and want[x:get_type_definition():get_full_name()] then missing = missing - 1 end
+    end
+    if count == 0 and missing > 0 then return "absent", id, count end
     local changed = false
     gim.applying = true
     -- done there, not here: a safe / container is opened the game's way first
@@ -5354,7 +5497,7 @@ local function apply_gimmick(data, guest)
             local want_done = want[T_BASE_DATA] and want[T_BASE_DATA]._IsDone == true
             for fname, v in pairs(w) do
                 local ok, cur = pcall(x.get_field, x, fname)
-                local undo = (guest or not full) and GIMMICK_NO_UNDO[fname]
+                local undo = protect and gim.no_undo[fname]
                 if undo and ok then
                     local a, b = cur == true and 1 or tonumber(cur) or 0, v == true and 1 or tonumber(v) or 0
                     if (undo == "up" and b > a) or (undo == "down" and b < a) then
@@ -5381,7 +5524,15 @@ local function apply_gimmick(data, guest)
     local body = gc:call("get_BodyGameObject")
     if changed then
         gim.applied_at[id] = now()
+        gim.theirs[id], gim.back[id] = true, full == 2 or nil
         gim.stats.applied = gim.stats.applied + 1
+        -- (mod66) a repair: no unlock trigger comes after it, and a running lock doesn't follow its data
+        if opts.take and want[T_BASE_DATA] and want[T_BASE_DATA]._IsLock == false then
+            pcall(function()
+                local lk = body:call("getComponent(System.Type)", sdk.typeof("app.GmLockV2"))
+                if lk and lk:get_field("_IsCurrLock") == true then lk:set_field("_IsCurrLock", false) end
+            end)
+        end
         local cur_go = body
         for _ = 1, 3 do
             if cur_go == nil then break end
@@ -5417,8 +5568,10 @@ local function apply_gimmick(data, guest)
             end
         end
     end
-    local ok, _, sig = pcall(gimmick_state, gc)
-    if ok then gim.sig[id] = sig end -- what we now have is not a change of ours
+    local ok, entries, sig = pcall(gimmick_state, gc)
+    if ok then gim.mark(id, entries, sig) end -- what we now have is not a change of ours
+    if missing > 0 then return "absent", id, count end -- (mod66) the rest once it's loaded
+    gim.absent[id] = nil -- an older one that waited
 end
 
 -- key-item triggers worth replaying: the outcome of using an item, never player input
@@ -5681,8 +5834,8 @@ local function gimmick_full_sync(t_now, peer_id)
         local id = context_id(gc)
         local ok, entries, sig = pcall(gimmick_state, gc)
         if id and ok and #entries > 0 then
-            gim.sig[id] = sig
-            send_ctrl(pack_gimmick(id, entries, true), job.pid)
+            gim.mark(id, entries, sig)
+            send_ctrl(pack_gimmick(id, entries, gim.back[id] and 2 or true), job.pid)
             gim.stats.sent = gim.stats.sent + 1
         end
     end
@@ -5716,6 +5869,23 @@ end
 
 -- the partner's gimmick messages, applied inside the game's GUI update
 gim.state_of, gim.contexts_of, gim.id_of = gimmick_state, gimmick_contexts, context_id
+-- (mod66) the sync check, in the host's game: what the partner has done and we haven't is taken here.
+-- take: { { id, entries, their fingerprint }, ... }. Not one that went back on purpose, nor the same state
+-- more than 4 times (a gimmick that keeps refusing it).
+gim.take_theirs = function(take)
+    local n = 0
+    for _, e in ipairs(take) do
+        local id, k = e[1], gim.took[e[1]]
+        if k == nil or k.sig ~= e[3] then k = { sig = e[3], n = 0 } gim.took[id] = k end
+        if k.n < 4 and not gim.back[id] and #gim.queue < 2048 then
+            k.n = k.n + 1
+            gim.queue[#gim.queue + 1] = { kind = MSG_GIMMICK, data = pack_gimmick(id, e[2], false), guest = true, take = true }
+            ext.dbg("gimmick %s: done in the partner's game and not here: taken (%d)", id:sub(1, 8), k.n)
+            n = n + 1
+        end
+    end
+    return n
+end
 -- these gimmicks again, whole, to one partner (the sync check's repair)
 gim.resend = function(pid, ids)
     local q = {}
@@ -5739,12 +5909,22 @@ gim.recheck_absent = function()
     if ext.settled and not ext.settled() then return end
     gimmick_contexts(t_now)
     local delayed = {}
-    for id, m in pairs(gim.absent) do
-        if gim.by_id[id] then
-            gim.absent[id] = nil
-            gim.queue[#gim.queue + 1] = m
+    -- (mod66) 200 at a time: most gimmicks of a chapter may be waiting for their area to load
+    local id, m = gim.absent_at, nil
+    if id ~= nil and gim.absent[id] == nil then id = nil end
+    for _ = 1, 200 do
+        id, m = next(gim.absent, id)
+        if id == nil then break end
+        local gc = gim.by_id[id]
+        if gc then
+            local okn, n = pcall(function() return gc:call("get_SDC"):get_field("_Structures"):call("get_Count") end)
+            if m.have == nil or (okn and n ~= m.have) then
+                gim.absent[id] = nil
+                gim.queue[#gim.queue + 1] = m
+            end
         end
     end
+    gim.absent_at = id
     if next(gim.absent_trig) ~= nil then
         local idx = trigger_index(t_now)
         for key, m in pairs(gim.absent_trig) do
@@ -5820,10 +6000,10 @@ gim.gui_tick = function()
         end
         local ok, err
         if m.kind == MSG_GIMMICK then
-            local id
-            ok, err, id = pcall(apply_gimmick, m.data, m.guest)
+            local id, have
+            ok, err, id, have = pcall(apply_gimmick, m.data, m.guest, m)
             if ok and err == "held" then gim.queue[#gim.queue + 1] = m end
-            if ok and err == "absent" and id then gim.absent[id] = m end -- the latest one wins
+            if ok and err == "absent" and id then m.have, m.late, gim.absent[id] = have, true, m end -- the latest one wins
         elseif m.kind == MSG_GIMMICK_FLAGS then
             ok, err = pcall(apply_gimmick_flags, m.data)
         elseif m.kind == MSG.GIMMICK_TRIGGER then
@@ -5851,6 +6031,7 @@ end
 gimmick_reset = function()
     gim.sig, gim.sent_at, gim.applied_at, gim.contexts, gim.cursor, gim.out, gim.hold = {}, {}, {}, nil, 1, {}, {}
     gim.caught = {}
+    gim.shape, gim.prog, gim.back, gim.theirs, gim.took, gim.moved_t, gim.absent_at = {}, {}, {}, {}, {}, nil, nil
     gim.absent, gim.absent_trig, gim.absent_t = {}, {}, nil
     gim.queue, gim.triggers, gim.trig_sent = {}, { by_addr = {}, by_key = {}, t = 0, chapter = "", forced = 0 }, {}
     gim.ids, gim.by_id = {}, {}
@@ -10980,7 +11161,7 @@ local function n_keys(t) local n = 0 for _ in pairs(t or {}) do n = n + 1 end re
 local function compare(a, b, who)
     -- (an empty table comes back from JSON as nothing)
     for _, k in ipairs({ "flows", "gims", "items", "foes", "puppets" }) do a[k], b[k] = a[k] or {}, b[k] or {} end
-    local out, counts = {}, { flows = 0, gims = 0, items = 0, foes = 0, gim_ids = {}, ahead = {} }
+    local out, counts = {}, { flows = 0, gims = 0, items = 0, foes = 0, gim_ids = {}, take = {}, ahead = {} }
     local function line(s) out[#out + 1] = s end
     line(string.format("sync check %s, us in %s, %s in %s", os.date("%Y-%m-%d %H:%M:%S"), tostring(a.chapter), who, tostring(b.chapter)))
     if a.chapter ~= b.chapter then line("DIFFERENT CHAPTERS: the rest compares things that can't match") end
@@ -11030,7 +11211,23 @@ local function compare(a, b, who)
                 end
             end
             gl[#gl + 1] = string.format("  %s %s: %s", name, id:sub(1, 8), table.concat(diffs, " "))
-            if #mine == #theirs then counts.gim_ids[#counts.gim_ids + 1] = id end
+            if #mine == #theirs then
+                -- (mod66) further on in their game: ours follows (it was sent back to ours, undone, every 90 s)
+                local own, their_e = false, nil
+                if ok and entries and #entries == #theirs then
+                    their_e = {}
+                    for i, e in ipairs(entries) do
+                        if gim.personal[e[1]] then own = true end
+                        their_e[i] = { e[1], e[2], e[3], math.tointeger(tonumber(theirs[i])) or 0 }
+                    end
+                end
+                if own then -- a collectible: each player's own
+                elseif their_e and not gim.back[id] and gim.behind(gim.progress(entries), gim.progress(their_e)) then
+                    counts.take[#counts.take + 1] = { id, their_e, other }
+                else
+                    counts.gim_ids[#counts.gim_ids + 1] = id
+                end
+            end
         end
     end
     counts.gims = #gl
@@ -11178,6 +11375,10 @@ local function report(ours, theirs, from, why)
         end
         local gim_calm = #(gim.queue or {}) == 0
             and not (ext.settled and not ext.settled()) and not ext.own_busy(180) -- (mod46)
+        if cfg.gimmick_sync and not (ext.old_world and ext.old_world(from)) then -- (mod66)
+            local nt = gim.take_theirs(c.take)
+            if nt > 0 then say("sync check: %d puzzle(s) / door(s) your partner had done are done here too", nt) end
+        end
         if cfg.gimmick_sync and gim.resend and gim_calm then ng = gim.resend(from, gim_ids) end
         -- (mod34) enemies dead here and alive there: the guest's copy is killed (the host's world is the
         -- one that counts). A zombie the guest still saw and fought after the host's game had it dead.
@@ -11304,7 +11505,10 @@ ext.check_late = function(t_now)
     end
     -- after a fresh start (the host's world didn't load) at once: the story was only caught up
     if check.next_auto == nil then check.next_auto = t_now + (ext.fresh_started and 5 or 60) end
+    -- (mod66) a puzzle or door just done here: both games compared 8 s later (30 s apart at least)
+    if gim.moved_t and t_now - gim.moved_t > 8 and t_now - (check.auto_t or -100) > 30 then check.next_auto = t_now end
     if t_now >= check.next_auto and check.waiting == nil then
+        check.auto_t, gim.moved_t = t_now, nil
         check.next_auto = t_now + 90 -- (mod34) every 90 s (was 5 minutes): differences are fixed sooner
         ext.fresh_started = nil
         request("automatic")
