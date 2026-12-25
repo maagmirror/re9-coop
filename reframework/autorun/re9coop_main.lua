@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod66" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod68" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -45,6 +45,7 @@ local cfg = {
     enemy_hz = 15,            -- enemy updates per second (host)
     enemy_posed = 4,          -- how many enemies nearest to the guest get their full skeleton
     world_sync = true,        -- share door pushes and pickups
+    elevators = true,         -- (mod68) one rides an elevator, the partner nearby is taken along
     gimmick_sync = true,      -- share gimmick states (locks, puzzles, switches, used keys)
     story_sync = true,        -- share story progress (level flow steps); experimental
     follow_host = true,       -- the guest goes to the host's chapter
@@ -412,6 +413,8 @@ local function refresh_player()
         local path = folder and folder:call("get_Path") or ""
         local fchap = path:match("^MainGame/([^/]+)") or path
         me.chapter = me.charsel_chapter and me.charsel_chapter(fchap) or fchap
+        if me.folders == nil or me.new_world then me.folders, me.new_world = {}, nil end -- (mod68) see ext.one_world
+        if me.chapter ~= "" then me.folders[me.chapter] = true end
         local ok, kind = pcall(function() return pc:call("get_KindID"):call("ToString") end)
         me.kind = ok and kind or "?"
         if me.charsel_on_player then me.charsel_on_player(me) end
@@ -448,7 +451,7 @@ local MSG_STORY = 21
 local MSG = { BOX = 22, SAVE = 23, GIMMICK_TRIGGER = 24, REVIVE = 25, RESCUE = 26, RECIPES = 27,
     CUTSCENE = 28, LOADED = 29, STORY_FWD = 30, DROP = 31, DROP_TAKEN = 32, PLAY_REQ = 33, PLAY = 34, KIT = 35, WORLD = 36, CHECK_REQ = 37, CHECK = 38,
     BODY_SOUND = 39, DOOR_ANGLE = 41, GIM_JOINT = 42, SCENE = 43, CUT_PLAY = 44, ENEMIES_DEAD = 45, LOBBY = 46,
-    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49, FLOWS = 50, FIRE = 51, IMPACT = 52, AWAY = 53, ARMS = 54, GUNS = 55, BODY_STOP = 56 }
+    NPC = 47, NPC_OWNERS = 48, KEY_GIVE = 49, FLOWS = 50, FIRE = 51, IMPACT = 52, AWAY = 53, ARMS = 54, GUNS = 55, BODY_STOP = 56, ELEVATOR = 57 }
 local FLAG_CUTSCENE = 64
 local FLAG_DOWN, FLAG_GRABBED = 128, 256
 -- 512 (written as a number where used: the main chunk is at its 200 locals): off the ground, falling or
@@ -2083,6 +2086,8 @@ local function on_ctrl(from, data)
         ext.later(function() world_ctrl(from, kind, data) end)
     elseif (kind == MSG_GIMMICK or kind == MSG_GIMMICK_FLAGS or kind == MSG.GIMMICK_TRIGGER) and gimmick_ctrl then
         gimmick_ctrl(from, kind, data)
+    elseif kind == MSG.ELEVATOR and ext.elev then
+        ext.later(function() ext.elev.ctrl(from, data) end)
     elseif kind == MSG.FLOWS and ext.flows_ctrl then
         ext.later(function() ext.flows_ctrl(from, data) end)
     elseif (kind == MSG_STORY or kind == MSG.STORY_FWD) and story_ctrl then
@@ -2127,7 +2132,23 @@ local function on_pose(from, data, t_now)
     -- (mod46) not the first time we hear of them: that's a join, which sends it all by itself
     if #p.snaps > 0 and t_now - p.last > 10 then p.gap_back = true end
     p.last = t_now
-    p.chapter = s.chapter
+    -- (mod68) p.folder: the chapter folder the partner is really in; p.chapter: ours, when both are parts of the
+    -- same loaded world (ext.alias)
+    local first, last = p.snaps[1], p.snaps[#p.snaps]
+    if not (last and s.t <= last.t and last.t - s.t < 5) then -- (one that came late took them back)
+        if p.folder ~= s.chapter and s.chapter ~= "" then
+            if p.folder and last and s.t - last.t < 2 and s.t > last.t then
+                p.seam = { from = p.folder, to = s.chapter, t = t_now, still = (s.pos - first.pos):length() < 0.3, tries = 0, at = 0 }
+                ext.dbg("%s went from %s to %s with no load", p.name or from, p.folder, s.chapter)
+            else
+                p.seam, p.folders = nil, {} -- through a load: another world, perhaps
+            end
+            p.folder, p.folders = s.chapter, p.folders or {}
+            p.folders[s.chapter] = true
+        end
+        p.chapter = ext.alias(from, s.chapter)
+    end
+    s.chapter = ext.alias(from, s.chapter)
     p.flags = s.flags
     local snaps = p.snaps
     if #snaps > 0 and s.t <= snaps[#snaps].t then return end -- old or duplicate
@@ -2139,12 +2160,57 @@ local function on_pose(from, data, t_now)
     end
 end
 
+-- (mod68) One loaded world may have several chapter folders, and an elevator, a door or a scene takes a player from
+-- one to the next with no load (Chap4_1020 -> Chap4_20). Everything here goes by the folder's name: with one player
+-- across, they didn't see each other, what they did was dropped, and the guest was sent after the host through a
+-- load screen. The folders each has been in since their last load are kept; with one in common it's the same
+-- world, and what comes from the partner's folder is taken as from ours.
+ext.one_world = function(from)
+    local p = peers[from]
+    if p == nil or p.folders == nil or me.go == nil or me.chapter == "" then return false end
+    for f in pairs(p.folders) do if f == me.chapter or (me.folders or {})[f] then return true end end
+    return false
+end
+ext.alias = function(from, chapter)
+    if chapter == me.chapter or chapter == nil or chapter == "" or not ext.one_world(from) then return chapter end
+    if peers[from].folders[chapter] or (me.folders or {})[chapter] then return me.chapter end
+    return chapter
+end
+-- the chapter a message begins with (after its kind), or nil
+ext.msg_chapter = function(data)
+    local n = string.byte(data, 2)
+    local c = n and n >= 5 and n < 40 and string.byte(data, 1) ~= MSG.WORLD and data:sub(3, 2 + n)
+    return c and #c == n and c:match("^%a+%d*_%d+$") and c or nil
+end
+ext.localize = function(from, data)
+    local c = ext.msg_chapter(data)
+    local a = c and ext.alias(from, c)
+    if a == c then return data end
+    return data:sub(1, 1) .. string.pack("<s1", a) .. data:sub(3 + #c)
+end
+
 local function receive()
     if net == nil then return end
     local t_now = now()
+    -- (mod68) sent just after the partner crossed, before their first pose from there: kept until it comes (1 s)
+    local held = ext.held or {}
+    ext.held = {}
+    local waits = {}
+    local function take(m)
+        local c = ext.msg_chapter(m.data)
+        m.t = m.t or t_now
+        if waits[m.from] or (c and t_now - m.t < 1 and ext.one_world(m.from) and peers[m.from].folder ~= c
+            and not peers[m.from].folders[c] and ext.alias(m.from, c) ~= me.chapter) then
+            waits[m.from] = true -- the ones after it too: in order
+            ext.held[#ext.held + 1] = m
+            return
+        end
+        ext.try("message " .. tostring(string.byte(m.data, 1)) .. " error", on_ctrl, m.from, ext.localize(m.from, m.data)) -- (mod61) said, not swallowed
+    end
+    for _, m in ipairs(held) do take(m) end
     for _, m in ipairs(net.recv(CH_CTRL, 64)) do
         stats.rx, stats.rx_bytes = stats.rx + 1, stats.rx_bytes + #m.data
-        ext.try("message " .. tostring(string.byte(m.data, 1)) .. " error", on_ctrl, m.from, m.data) -- (mod61) said, not swallowed
+        take(m)
     end
     for _, m in ipairs(net.recv(CH_POSE, 256)) do
         stats.rx, stats.rx_bytes = stats.rx + 1, stats.rx_bytes + #m.data
@@ -2155,9 +2221,9 @@ local function receive()
         if string.byte(m.data, 1) == MSG.NPC then
             if ext.npc then ext.try("NPC message error", ext.npc.recv, m.from, m.data, t_now) end
         elseif string.byte(m.data, 1) == MSG.NPC_OWNERS then
-            if ext.npc then pcall(ext.npc.recv_owners, m.from, m.data) end
+            if ext.npc then pcall(ext.npc.recv_owners, m.from, ext.localize(m.from, m.data)) end
         elseif enemy_recv then
-            ext.try("enemy message error", enemy_recv, m.from, m.data, t_now)
+            ext.try("enemy message error", enemy_recv, m.from, ext.localize(m.from, m.data), t_now)
         end
     end
 end
@@ -3203,6 +3269,7 @@ local function read_enemy(data)
     local s = {}
     local _, x, y, z, qx, qy, qz, qw, pos
     _, s.seq, s.t, s.chapter, s.id, s.kind, s.flags, x, y, z, qx, qy, qz, qw, s.hp, pos = string.unpack(ENEMY_HEAD, data)
+    s.chapter = ext.alias(from, s.chapter) -- (mod68)
     s.pos, s.rot = Vector3f.new(x, y, z), unpack_quat(qx, qy, qz, qw)
     if s.flags & F_POSE ~= 0 then
         local n
@@ -4426,6 +4493,7 @@ world_late = function(t_now)
     end
     world.angle_scan(t_now)
     if ext.joint_scan then pcall(ext.joint_scan, t_now) end
+    if ext.elev then ext.try("elevator error", ext.elev.tick, t_now) end -- (mod68)
     if #world.out == 0 then return end
     local out = world.out
     world.out = {}
@@ -4711,6 +4779,7 @@ end
 npc.recv = function(from, data, t_now)
     if not foes.chapter_peers[from] then return end
     local ok, s = pcall(read_npc, data)
+    if ok then s.chapter = ext.alias(from, s.chapter) end -- (mod68)
     if not ok or s.chapter ~= me.chapter or npc.runs(s.id) then return end
     local st = npc.states[s.id]
     if st == nil then
@@ -4901,6 +4970,234 @@ npc.late = function(t_now)
 end
 end)()
 
+
+-- (mod68) Two parts of one loaded world. An elevator may take the player from one chapter folder to the next with
+-- no load (Chap4_1020 -> Chap4_20, 2026-12-25): the partner's game stayed in the first, everything sent from the
+-- other folder was dropped here (the very steps that move the elevator), and after 20 s the guest was sent
+-- there through a load screen. p.seam: the partner's folder changed with no gap and no jump in their place.
+ext.seam = function(p)
+    local m = p and p.seam
+    if m == nil or m.from ~= me.chapter or m.to ~= p.folder or me.go == nil then return nil end
+    return m
+end
+-- next to a partner who went on that way (true: asked for)
+ext.seam_warp = function(p)
+    local m, s = ext.seam(p), p.snaps[#p.snaps]
+    if m == nil or s == nil or now() - (p.last or 0) > 1.5 or (p.flags or 0) & (512 | FLAG_DOWN | FLAG_GRABBED) ~= 0 then return false end
+    if in_cutscene() or ext.own_busy() then return false end
+    if (s.pos - me.go:call("get_Transform"):call("get_Position")):length() < 3 then return false end
+    say("%s went on: taking you along", p.name or "your partner")
+    ext.dbg("elevator: %s -> %s with the partner", m.from, m.to)
+    return ext.warp_to(s.pos, s.rot)
+end
+
+-- (mod68) Elevators, together. The floor asked for went to the partner's game with the gimmick's data: its cabin
+-- left without its player. When a cabin moves here with our player on it, the partner within 30 m is put
+-- into their own copy of it, at the same spot of the cabin; when it has stopped, if they aren't there, next to us.
+-- Told by the movement alone (something of the elevator and our player rise or sink by the same amount).
+;(function()
+local TYPES = { "app.GmElevator", "app.GmMotionElevator" }
+local E = { list = {}, list_t = 0, next = 0, ride = nil, asked = nil, invited = {}, wait = nil, RANGE = 30 }
+ext.elev = E
+local T_CORE = sdk.typeof("app.GimmickCore")
+
+local function my_pos() return me.go:call("get_Transform"):call("get_Position") end
+local function field(o, n)
+    local ok, v = pcall(function() return o:get_field(n) end)
+    if ok then return v end
+end
+-- what may be the cabin: things with a position, in the same order in both games
+local function movers(c, tname)
+    local out = {}
+    local function add(x) if x ~= nil and #out < 60 then out[#out + 1] = x end end
+    if tname == "app.GmElevator" then add(field(c, "_ControlTransform")) end
+    local go = field(c, "_MotionObj") or c:call("get_GameObject")
+    pcall(function()
+        local tr = go:call("get_Transform")
+        add(tr)
+        for _, j in ipairs(tr:call("get_Joints"):get_elements()) do add(j) end
+    end)
+    return out
+end
+local function refresh(t)
+    if t < E.list_t and E.chapter == me.chapter then return end
+    E.list_t, E.chapter = t + 5, me.chapter
+    local old, list = E.list, {}
+    for _, tn in ipairs(TYPES) do
+        local okc, comps = pcall(world.scene_components, sdk.typeof(tn))
+        for _, c in ipairs(okc and comps or {}) do
+            local ok, id = pcall(function()
+                return c:call("get_GameObject"):call("getComponent(System.Type)", T_CORE):call("get_ContextID"):call("ToString")
+            end)
+            if ok and id and not id:find("^00000000%-0000") then
+                local o = old[id]
+                list[id] = o and o.addr == c:get_address() and o
+                    or { id = id, c = c, tn = tn, addr = c:get_address(), m = movers(c, tn), base = {}, at = {}, still = t }
+            end
+        end
+    end
+    E.list = list
+end
+E.reset = function() E.list, E.list_t, E.ride, E.wait = {}, 0, nil, nil end
+
+local function pos_of(x)
+    local ok, p = pcall(x.call, x, "get_Position")
+    return ok and p or nil
+end
+local function floor_of(e)
+    local v = field(e.c, "_NextFloor")
+    return type(v) == "number" and math.floor(v) or -1
+end
+-- for the log: an elevator that doesn't go
+local function state_of(e)
+    local d = field(e.c, "_GmElevatorData") or field(e.c, "_GmMotionElevatorData")
+    local t = {}
+    for _, n in ipairs({ "_CurrentFloor", "_RequestNextFloor", "_RequestDoor", "_IsLoadWait", "_IsMovingObject", "_CurrentFloorIndex", "_NextFloorIndex" }) do
+        local v = d and field(d, n)
+        if v ~= nil then t[#t + 1] = n:sub(2) .. "=" .. tostring(v) end
+    end
+    return table.concat(t, " ")
+end
+local function send(phase, e, k, rel)
+    local p = my_pos()
+    ext.send_ctrl(string.pack("<BBs1Bi4ffffff", MSG.ELEVATOR, phase, e.id, k, floor_of(e), rel.x, rel.y, rel.z, p.x, p.y, p.z))
+end
+
+local function watch(t)
+    local mp = my_pos()
+    for _, e in pairs(E.list) do
+        local near, moving = false, false
+        for k, x in ipairs(e.m) do
+            local p = pos_of(x)
+            if p then
+                if (p - mp):length() < 15 then near = true end
+                local last = e.at[k]
+                e.at[k] = p.y
+                if last and math.abs(p.y - last) > 0.003 then
+                    moving = true
+                    local b = e.base[k]
+                    if b and E.ride == nil and math.abs(p.y - b[1]) > 0.25 and math.abs((mp.y - b[2]) - (p.y - b[1])) < 0.15
+                        and math.sqrt((p.x - mp.x) ^ 2 + (p.z - mp.z) ^ 2) < 8 then
+                        local own = not (E.asked and t - E.asked < 60)
+                        E.ride = { e = e, k = k, own = own }
+                        ext.dbg("elevator %s: we ride it%s (%s)", e.id:sub(1, 8), own and "" or " with the partner", state_of(e))
+                        if own then send(0, e, k, mp - p) end
+                    end
+                else
+                    e.base[k] = { p.y, mp.y }
+                end
+            end
+        end
+        if moving then e.still = t end
+        if near and t >= (e.log_t or 0) then
+            e.log_t = t + 1
+            local s = state_of(e)
+            if s ~= e.log then
+                e.log = s
+                ext.dbg("elevator %s %s: %s", e.id:sub(1, 8), e.tn, s)
+            end
+        end
+    end
+    local r = E.ride
+    if r and t - r.e.still > 1 then
+        E.ride, E.asked = nil, nil
+        ext.dbg("elevator %s: stopped", r.e.id:sub(1, 8))
+        if r.own then send(1, r.e, r.k, Vector3f.new(0, 0, 0)) end
+    end
+end
+
+E.ctrl = function(from, data)
+    if not cfg.elevators or not world_shared() then return end
+    local _, phase, id, k, floor, rx, ry, rz, x, y, z = string.unpack("<BBs1Bi4ffffff", data)
+    local t, pos = now(), Vector3f.new(x, y, z)
+    if phase == 0 then
+        E.invited[from] = nil
+        if me.go == nil or (pos - my_pos()):length() > E.RANGE then return end
+        E.invited[from] = t
+        E.wait = { phase = 0, id = id, k = k, floor = floor, rel = Vector3f.new(rx, ry, rz), till = t + 15, t = t }
+    elseif E.invited[from] and t - E.invited[from] < 180 then
+        E.invited[from] = nil
+        E.wait = { phase = 1, pos = pos, till = t + 25, t = t }
+    end
+end
+
+local function take_along(t)
+    local w = E.wait
+    if t > w.till then E.wait = nil return end
+    if in_cutscene() or ext.own_busy() then return end
+    local mp = my_pos()
+    if w.phase == 1 then
+        E.wait = nil
+        if (w.pos - mp):length() > 5 or math.abs(w.pos.y - mp.y) > 1.5 then
+            say("your partner's elevator has arrived: taking you there")
+            ext.later(function() ext.warp_to(w.pos, me.go and me.go:call("get_Transform"):call("get_Rotation")) end)
+        end
+        return
+    end
+    -- no such elevator loaded here: next to them once it has arrived
+    local e = E.list[w.id]
+    local cabin = e and e.m[w.k] and pos_of(e.m[w.k])
+    if cabin == nil then return end
+    if not w.aboard then
+        w.aboard, E.asked = true, t
+        local d = cabin + w.rel - mp
+        if math.sqrt(d.x * d.x + d.z * d.z) > 1.2 or math.abs(d.y) > 1.0 then
+            say("your partner took the elevator: you go along")
+            ext.later(function()
+                local p = me.go and pos_of(e.m[w.k])
+                if p then ext.warp_to(p + w.rel + Vector3f.new(0, 0.05, 0), me.go:call("get_Transform"):call("get_Rotation")) end
+            end)
+        end
+    elseif t - w.t > 1.5 then
+        E.wait = nil
+        -- ours hasn't left by itself: the same floor is asked for
+        if t - e.still > 1 and w.floor >= 0 and e.tn == "app.GmElevator" then
+            ext.dbg("elevator %s: ours stood still, asked for floor %d (%s)", e.id:sub(1, 8), w.floor, state_of(e))
+            ext.later(function()
+                local d = field(e.c, "_GmElevatorData")
+                if d and field(d, "_CurrentFloor") ~= w.floor then
+                    pcall(d.call, d, "set_RequestNextFloor", w.floor)
+                    pcall(d.call, d, "onDirty")
+                end
+            end)
+        end
+    end
+end
+
+E.tick = function(t)
+    if t < E.next then return end
+    E.next = t + 1 / 15
+    if me.go == nil or not cfg.elevators or not world_shared() then return end
+    if now() - (me.loaded_at or 0) > 3 then
+        refresh(t)
+        watch(t)
+        if E.wait then take_along(t) end
+    end
+    -- arrived in the partner's chapter through a jump: it starts at the chapter's beginning, they're further on
+    if ext.jumped and t - ext.jumped > 240 then ext.jumped = nil end
+    if ext.jumped and (me.world_t or 0) >= ext.jumped - 1 and t - (me.loaded_at or 0) > 5 and ext.settled() and not in_cutscene() and not ext.player_busy() then
+        for _, p in pairs(peers) do
+            local s = p.snaps[#p.snaps]
+            if ext.jumped and s and p.chapter == me.chapter and t - (p.last or 0) < 1.5
+                and (p.flags or 0) & (512 | FLAG_DOWN | FLAG_GRABBED | FLAG_CUTSCENE) == 0 then
+                ext.jumped = nil
+                if (s.pos - my_pos()):length() > 15 then
+                    say("taking you to %s", p.name or "your partner")
+                    ext.warp_to(s.pos, s.rot)
+                end
+            end
+        end
+    end
+    -- a partner standing still who's now in the next part of the world: an elevator or a scene took them
+    for _, p in pairs(peers) do
+        local m = ext.seam(p)
+        if m and m.still and m.tries < 3 and t - m.t > 1.5 and t - m.t < 90 and t >= m.at then
+            m.at = t + 1
+            if ext.seam_warp(p) then m.tries, m.at = m.tries + 1, t + 8 end
+        end
+    end
+end
+end)()
 
 -- Teleport our player 1 m behind the host / nearest partner (same chapter preferred), like walking up to them.
 local function partner_to_follow()
@@ -5450,7 +5747,7 @@ local function apply_gimmick(data, guest, opts)
     opts = opts or {}
     -- (0 is true in Lua: "not full" never was, so the host's live changes undid the guest's)
     local protect = full ~= 2 and (guest or full == 0 or opts.late or opts.take
-        or now() - (me.loaded_at or 0) > 90) -- a whole state undoes only right after our load (joining)
+        or now() - (me.loaded_at or 0) > 90 or now() - (me.world_t or 0) > 240) -- a whole state undoes only right after our load (joining)
     local is_door_ctx = world.doors[id] ~= nil or want["app.structure.GmDoorData"] ~= nil
         or want["app.structure.GmDoubleDoorData"] ~= nil or want["app.structure.GmSlideDoorData"] ~= nil
     local sdc = gc:call("get_SDC")
@@ -6029,6 +6326,11 @@ gim.gui_tick = function()
 end
 
 gimmick_reset = function()
+    -- (mod68) the same world, our player only read again (another folder, a view switch): what the partner did and
+    -- waits here was thrown away
+    local keep = me.redetect_same and not ext.unloading
+        and { "queue", "absent", "absent_trig", "sig", "shape", "prog", "back", "theirs", "took", "applied_at", "out" } or {}
+    for i, k in ipairs(keep) do keep[i] = { k, gim[k] } end
     gim.sig, gim.sent_at, gim.applied_at, gim.contexts, gim.cursor, gim.out, gim.hold = {}, {}, {}, nil, 1, {}, {}
     gim.caught = {}
     gim.shape, gim.prog, gim.back, gim.theirs, gim.took, gim.moved_t, gim.absent_at = {}, {}, {}, {}, {}, nil, nil
@@ -6036,6 +6338,7 @@ gimmick_reset = function()
     gim.queue, gim.triggers, gim.trig_sent = {}, { by_addr = {}, by_key = {}, t = 0, chapter = "", forced = 0 }, {}
     gim.ids, gim.by_id = {}, {}
     gim.full_pending, gim.full_done_for, gim.full_synced, gim.full_queues, gim.flags_sent = nil, nil, {}, {}, { -1, -1 }
+    for _, e in ipairs(keep) do gim[e[1]] = e[2] end
 end
 
 gimmicks_late = function(t_now)
@@ -6673,6 +6976,7 @@ local function jump_to_chapter(name)
         pcall(lf.call, lf, "requestGameJump")
     end)
     story.stats.jumps = story.stats.jumps + 1
+    story.jumped, ext.jumped = now(), now() -- (mod68) see ext.elev.tick: next to the partner once there
     if ext.fade_arm then ext.fade_arm() end
     say("going to %s", name)
     return true
@@ -6837,8 +7141,16 @@ go_to_partner_chapter = function()
     local p = partner_to_follow and partner_to_follow()
     if p == nil or p.chapter == "" then return "no partner" end
     if p.chapter == me.chapter then return "you're already in " .. me.chapter end
-    story.follow.tries = story.follow.tries + 1
-    jump_to_chapter(chapter_jump_name(p.chapter, story.follow.tries - 1))
+    -- (mod68) not a second jump over the first (the button pressed twice, or with the automatic one)
+    if now() - (story.jumped or -100) < 20 then return "already on the way, wait" end
+    local f = story.follow
+    f.tries, f.at = f.tries + 1, now() + 45
+    local scene = p.scene_chapter == p.chapter and p.scene or ""
+    if scene ~= "" and f.tries % 3 == 1 and story.scene_fits(scene, p.chapter) then
+        jump_to_chapter(scene) -- the scene they're in: the folder alone may hold several
+    else
+        jump_to_chapter(chapter_jump_name(p.chapter, f.tries - 1))
+    end
     return "going to " .. p.chapter
 end
 
@@ -6855,6 +7167,7 @@ story_ctrl = function(from, kind, data)
     -- the guest's own game made in this very world and that got lost on the way (story_repair).
     local st_h = session.status
     if st_h and st_h.is_host and from ~= LOOPBACK_ID and not ext.story_manual and not ext.story_own
+        and not ext.story_accept(from) -- (mod67)
         and (kind == MSG.STORY_FWD or (ext.old_world and ext.old_world(from))) then
         story.stats.refused = (story.stats.refused or 0) + 1
         return
@@ -8060,25 +8373,32 @@ sync.tell = function(t_now)
         end
     end
 end
--- the guest: the host has loaded. True when that's dealt with here.
+-- The guest: the host has loaded. True when there's nothing more to do here. (mod67) It isn't sent to the main menu
+-- to join again any more (each death of the host threw the guest out): it stays where it is and the two worlds
+-- are put together, forward only (loaded_ctrl). Going to the host's save from the menu is up to the guest (F9).
 sync.host_loaded = function(flag)
     local fr = ext.fresh
-    if fr == nil or not cfg.fresh_join then return end
+    if fr == nil or not cfg.fresh_join then return true end
     if fr.phase == "await_world" then
         fr.parts, fr.world_ready, fr.ask_t = nil, false, 0 -- the one on its way is the old one
-    elseif fr.active and flag == AFTER_DEATH and (me.go == nil or me.dead or now() - (me.loaded_at or -100) < 30) then
-        return -- we died too: the same checkpoint loads here
-    elseif fr.active then
-        sync.rejoin = true -- once our game is up: see sync_late
+        return true
     end
+    if not fr.active then return true end
+    if flag == AFTER_DEATH and (me.go == nil or me.dead or now() - (me.loaded_at or -100) < 30) then
+        return true -- we died too: the same checkpoint loads here
+    end
+    if flag ~= AFTER_DEATH then ext.f9_till = now() + 60 end
+    return false
 end
+-- (mod67) the host: a guest that stayed in while we loaded is sending its whole world; its story counts then
+ext.story_accept = function(id) return now() < ((sync.accept or {})[id] or 0) end
 
 ext.loaded_ctrl = function(from, _, data)
     local st_n = session.status
     local owner = st_n and not st_n.is_host and from == st_n.owner
     if owner then
         local _, _, fl = string.unpack("<Bs1B", data)
-        if fl ~= STAYED then sync.host_loaded(fl) return end -- (mod52) never our world to the host
+        if fl ~= STAYED and sync.host_loaded(fl) then return end
     elseif st_n and st_n.is_host and sync.old[from] and sync.host_load and sync.host_load.dead then
         sync.old[from] = nil -- we both died, and it has loaded
     end
@@ -8086,7 +8406,12 @@ ext.loaded_ctrl = function(from, _, data)
     local _, chapter, flag = string.unpack("<Bs1B", data)
     if chapter ~= me.chapter or me.go == nil then return end
     if flag == STAYED then
-        if st_n and st_n.is_host then return end -- (mod52)
+        if st_n and st_n.is_host then -- (mod67) 60 s: its steps are sent again after 15 and 45 s
+            sync.old[from] = nil
+            sync.accept = sync.accept or {}
+            sync.accept[from] = now() + 60
+            say("your partner stayed in the game: taking what they had done")
+        end
         sync.partner_stayed = true
         return
     end
@@ -8110,18 +8435,6 @@ end
 -- tell the partners once our game has loaded (up to 10 s, until someone is there)
 ext.sync_late = function(t_now)
     sync.tell(t_now)
-    if sync.rejoin then -- (mod52)
-        me.announce_load = nil
-        local fr = ext.fresh
-        if fr == nil or not fr.active then
-            sync.rejoin = nil
-        elseif me.go and fr.phase ~= "loading_world" and t_now - (me.loaded_at or 0) > 5 then
-            sync.rejoin = nil
-            say("the host loaded a save: joining its world again")
-            ext.fresh_return_to_title()
-        end
-        return
-    end
     if me.announce_load == nil or me.go == nil then return end
     -- (mod46) a minute more after the main menu: the partner's connection may come back later than our load
     if t_now > me.announce_load + (ext.from_title and 50 or 0) then
@@ -10454,7 +10767,7 @@ local function fade_watch(t_now)
                     fresh.unlocks = nil
                     ext.stuck_t = t_now
                     fresh.stuck_till = t_now + 60
-                    say("the story keeps locking your controls: the HOST goes to the main menu and loads the last save, the guest joins again by itself")
+                    say("the story keeps locking your controls: the guest holds F9 (main menu) first, then the HOST loads the last save")
                 end
                 ext.later(unlock_stuck_player)
                 say(armed and "player input was stuck after transition: unlocked" or "player input was locked for 30 s outside a cutscene: unlocked")
@@ -10728,8 +11041,8 @@ ext.fresh_late = function(t_now)
             ext.fresh_stuck_since = ext.fresh_stuck_since or t_now
             if t_now - ext.fresh_stuck_since > 15 then
                 ext.fresh_fallback, ext.fresh_stuck_since = nil, nil
-                say("your weapon can't come out in this fresh start: joining again through the host's world")
-                ext.fresh_return_to_title()
+                ext.f9_till = t_now + 120 -- (mod67) up to the player, not by itself
+                say("your weapon can't come out in this fresh start: hold F9 to join again through the host's world")
             end
         else
             ext.fresh_stuck_since = nil
@@ -10990,9 +11303,11 @@ ext.fresh_draw = function()
             or "Connected: the host is loading or at the main menu, you go in once they play"
     elseif fresh.phase == "starting" then
         msg = "Starting the co-op playthrough in the host's chapter..."
-    elseif ext.fresh_hold() and me.go then
-        -- (mod56) no menu needed
-        msg = "CO-OP PAUSED (your own save is loaded): hold F9 to go to the main menu and join. What you haven't saved is lost"
+    elseif me.go and (ext.fresh_hold() or (fresh.active and now() < math.max(ext.f9_till or 0, fresh.stuck_till or 0))) then
+        -- (mod56) no menu needed; (mod67) and only if the player wants to
+        msg = ext.fresh_hold() and "CO-OP PAUSED (your own save is loaded): hold F9 to go to the main menu and join. What you haven't saved is lost"
+            or now() < (fresh.stuck_till or 0) and "STORY STUCK: you hold F9 (main menu) first, then the HOST loads the last save; you go in by yourself"
+            or "You stay in the game. Only if something is wrong: hold F9 to go in again through the host's world"
         local okk, down = pcall(function() return reframework:is_key_down(0x78) end)
         if okk and down then
             fresh.f9_t = fresh.f9_t or now()
@@ -11007,7 +11322,7 @@ ext.fresh_draw = function()
         msg = "Joining " .. session.want.name .. "..."
     end
     if msg == nil and me.go and now() < (fresh.stuck_till or 0) then -- (mod46)
-        msg = "STORY STUCK: the HOST goes to the main menu and loads the last save; the guest rejoins by itself"
+        msg = "STORY STUCK: your partner holds F9 (main menu) first, then you, the HOST, load the last save"
     end
     if msg then draw.text(msg, 960 - #msg * 3.5, 80, 0xFF80FFFF) end
 end
@@ -11437,6 +11752,7 @@ ext.check_ctrl = function(from, kind, data)
         local okr, _, s = pcall(string.unpack, "<Bs4", data)
         ext.later(function()
             local okj, theirs = pcall(json.load_string, okr and s or "")
+            if okj and type(theirs) == "table" then theirs.chapter = ext.alias(from, theirs.chapter) end -- (mod68)
             local story_only = okj and type(theirs) == "table" and theirs.why == "story" -- (mod44)
             local ok, d = pcall(digest, story_only)
             if not ok then say("sync check failed here: %s", tostring(d)) return end
@@ -11456,6 +11772,7 @@ ext.check_ctrl = function(from, kind, data)
         local _, s = string.unpack("<Bs4", data)
         ext.later(function()
             local okj, theirs = pcall(json.load_string, s)
+            if okj and type(theirs) == "table" then theirs.chapter = ext.alias(from, theirs.chapter) end -- (mod68)
             -- (mod44) a story-only answer has no gimmicks or enemies to compare
             local story_only = okj and type(theirs) == "table" and theirs.why == "story"
             local okd, ours = pcall(digest, story_only)
@@ -12813,11 +13130,13 @@ ext.scene_caches_reset = function()
         if me.redetect_same and not ext.unloading and ext.life.ic_handle then ext.life.ic_stale = ext.life.ic_handle end
         ext.life.ic_handle, ext.life.revive_next = nil, nil
     end
+    if ext.elev then ext.elev.reset() end
     if ext.mark_scene then pcall(ext.mark_scene) end
     if ext.lock_props then ext.lock_props.list = nil end
 end
 
 local function scene_leaving()
+    me.new_world, me.world_t = true, now() -- (mod68) a real load
     ext.unloading = true -- (mod41) the scene's objects are going: nothing is restored on them
     pcall(ext.scene_caches_reset) -- (modified build) also when our player was already gone
     if me.go ~= nil then
@@ -15179,6 +15498,7 @@ local function draw_details(st)
         option("Share enemies (both players need it on)", "enemy_sync")
         option("Share doors and pickups", "world_sync")
         option("Share locks, puzzles and switches", "gimmick_sync")
+        option("Ride elevators together", "elevators")
         option("Share story progress", "story_sync")
         option("Share crafting recipes", "recipe_sync")
         option("Share what enemies drop", "share_drops")

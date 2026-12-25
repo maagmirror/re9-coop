@@ -165,7 +165,12 @@
 >   - **Puzzles y puertas se arreglan solos / Puzzles and doors fix themselves:** lo que está hecho en un juego y en el otro no, se completa en el otro, sea host o invitado (unos 8 a 30 s después de hacerlo, y cada 90 s). Antes el host le mandaba su estado viejo al invitado y le deshacía lo hecho.
 >   - Un cambio de un puzzle que todavía no está cargado en tu juego (estás lejos) ya no se pierde: se aplica al llegar. Y al cargarse, su estado inicial ya no pisa lo que hizo el compañero.
 >   - "Lock again" y "Open" ahora valen en los dos juegos (antes solo en el tuyo).
-> - **Versión:** `0.17.2-mod66`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **mod67: nadie sale al menú para sincronizar / Nobody is sent to the menu to sync:** si el host muere o carga una partida, el invitado se queda jugando y los dos mundos se juntan, siempre hacia adelante (historia, puzzles, puertas, baúl). Reemplaza lo de mod46 y mod52. Volver a entrar por el mundo del host es opcional: mantener F9. Para volver de verdad a un guardado viejo, el invitado sale primero al menú; si se queda, su avance pasa al host.
+> - **mod68: ascensores juntos / Elevators together:** si uno baja o sube y el otro está a menos de 30 m, el mod lo sube a su cabina; si no se pudo, al llegar lo deja al lado (opción "Ride elevators together").
+>   - **Cambio de zona / Changing area:** un ascensor, una puerta o una escena puede pasar a otra zona sin pantalla de carga (`Chap4_1020` -> `Chap4_20`). Con uno de cada lado no se veían, se descartaba lo que hacía cada uno y a los 20 s el invitado saltaba con una pantalla de carga. Ahora las zonas del mismo mundo cargado cuentan como una sola.
+>   - **Ir al capítulo del compañero:** va a la escena donde está, no se pisan dos saltos, y al llegar te deja al lado (antes, al principio del capítulo).
+>   - El log anota el estado de cada ascensor cercano.
+> - **Versión:** `0.17.2-mod68`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 
