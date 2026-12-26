@@ -171,7 +171,8 @@
 >   - **Ir al capítulo del compañero:** va a la escena donde está, no se pisan dos saltos, y al llegar te deja al lado (antes, al principio del capítulo).
 >   - El log anota el estado de cada ascensor cercano.
 > - **mod69: armas que no salían al scrollear / Weapons missing from the wheel:** un arma que el mod ponía en la mochila quedaba sin lugar en el selector. Ahora recibe sola un lugar libre (una vez: si la sacás vos, queda afuera). Botón en **Fix**: "A weapon I carry isn't in the weapon wheel".
-> - **Versión:** `0.17.2-mod69`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
+> - **mod70: puertas que quedaban a medias / Doors left half open:** una puerta que uno abrió, movió la historia y no terminó de abrirse (ascensor `Gm21_003`, `Chap4_1020`) la termina el host sola a los 25 s, en los dos juegos, y corren los pasos de historia que se frenaban por atrasados. Si no es claramente una puerta, solo avisa: botón en **Fix**, "We opened it and it didn't open". El log anota qué pasos vinieron del compañero y las piezas del objeto. Probado en simulación, todavía no en el juego.
+> - **Versión:** `0.17.2-mod70`. Si tu compañero tiene otro archivo, el log muestra `WARNING: ... runs co-op ...`.
 >
 > Ambos jugadores deben usar este mismo archivo. / Both players must use this same file.
 

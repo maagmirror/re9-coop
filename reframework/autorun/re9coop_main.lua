@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod69" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod70" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -5433,6 +5433,7 @@ gim = {
     -- (mod66) context id -> how many fields it had; its progress; true: it went back on purpose here;
     -- true: its state is the partner's; the partner's state taken by the sync check, and how often
     shape = {}, prog = {}, back = {}, theirs = {}, took = {},
+    used = {}, half_tried = {}, -- (mod70) context id -> when it was used and isn't done; finished by us already
     cursor = 1, contexts = nil, contexts_t = 0, chapter = "",
     full_pending = nil,   -- list of context ids still to send in the initial full sync (lobby owner)
     full_done_for = nil,  -- peer id we did the full sync for
@@ -5596,6 +5597,7 @@ ext.unlock_gimmick = function(gc)
         if lk then lk:set_field("_IsCurrLock", false) end
     end)
     if id then gim.applied_at[id] = now() end
+    ext.steps.replay_start() -- (mod70)
     gim.by_hand(id, gc, false)
     say("opened %s again (save and load if it still doesn't open)", tostring(id))
 end
@@ -5652,7 +5654,12 @@ gim.behind = function(a, b) -- a is short of b in something
     return false
 end
 gim.mark = function(id, entries, sig)
-    gim.sig[id], gim.shape[id], gim.prog[id] = sig, #entries, gim.progress(entries)
+    local was, is = gim.prog[id], gim.progress(entries)
+    -- (mod70) used just now (by us or the partner), for gim.half_tick
+    local used, done = T_BASE_DATA .. "._IsInteracted", T_BASE_DATA .. "._IsDone"
+    if is[done] == 1 then gim.used[id] = nil
+    elseif was and was[used] == 0 and is[used] == 1 then gim.used[id] = now() end
+    gim.sig[id], gim.shape[id], gim.prog[id] = sig, #entries, is
 end
 -- a state set by hand from the menu ("Lock again", "Open"): the partner's game too. It was only done here.
 gim.by_hand = function(id, gc, back)
@@ -5821,6 +5828,10 @@ local function apply_gimmick(data, guest, opts)
     local body = gc:call("get_BodyGameObject")
     if changed then
         gim.applied_at[id] = now()
+        -- (mod70) half done here, and the partner's game has just finished it: the steps ours owed may run
+        if gim.used[id] and now() - gim.used[id] > gim.HALF_WAIT and want[T_BASE_DATA] and want[T_BASE_DATA]._IsDone == true then
+            ext.steps.replay_start()
+        end
         gim.theirs[id], gim.back[id] = true, full == 2 or nil
         gim.stats.applied = gim.stats.applied + 1
         -- (mod66) a repair: no unlock trigger comes after it, and a running lock doesn't follow its data
@@ -6274,8 +6285,99 @@ gim.repair_tick = function()
     end
 end
 
+-- (mod70) Used, but never finished. A door one player opened moved the story on in both games (100 -> 200 -> 250)
+-- and then stood still in both, used and not done: closed for good (the elevator door Gm21_003 in Chap4_1020,
+-- 2026-12-26). Such a gimmick: used, not done, not locked, a story flow stepped around that moment and has stood
+-- still for 25 s since. A door is finished by itself (host, once each); anything else may be a puzzle that
+-- waits for something, so it's only said, and the menu's button does it.
+gim.HALF_WAIT, gim.HALF_NEAR = 25, 12
+gim.half_flow = function(used_t, t) -- a flow that stepped as it was used and stopped there
+    for hash, a in pairs(ext.steps.at) do
+        if (ext.steps.cur[hash] or 0) ~= 0 and a.t > used_t - 20 and a.t < used_t + 30 and t - a.t >= gim.HALF_WAIT then return hash end
+    end
+end
+-- "door", "other", or nil (an ordinary door, which has its own sync); and its parts, for the log
+gim.half_kind = function(body)
+    local names, kind = {}, "other"
+    local function scan(go)
+        local okc, comps = pcall(function() return go:call("get_Components"):get_elements() end)
+        for _, c in ipairs(okc and comps or {}) do
+            local tn = c:get_type_definition():get_full_name()
+            if tn:find("^app%.Gm") or tn:find("^app%.Gimmick") then
+                names[#names + 1] = tn:sub(5)
+                if tn == "app.GmDoorV3" or tn == "app.GmDoubleDoorV3" then kind = nil
+                elseif kind and (tn:find("Door", 1, true) or tn:find("Elevator", 1, true)) then kind = "door" end
+            end
+        end
+    end
+    scan(body)
+    local ch = body:call("get_Transform"):call("get_Child")
+    for _ = 1, 40 do
+        if ch == nil then break end
+        scan(ch:call("get_GameObject"))
+        ch = ch:call("get_Next")
+    end
+    return kind, table.concat(names, " ")
+end
+-- the half-done ones near us, nearest first. any: without the story's sign (the menu's button)
+gim.half_list = function(t, any)
+    local out = {}
+    if me.go == nil then return out end
+    local mp = me.go:call("get_Transform"):call("get_Position")
+    gimmick_contexts(t)
+    for id, used_t in pairs(gim.used) do
+        local gc = gim.by_id[id]
+        local flow = gim.half_flow(used_t, t)
+        if gc and (any or (flow and t - used_t >= gim.HALF_WAIT)) then
+            pcall(function()
+                local body = gc:call("get_BodyGameObject")
+                local d = (body:call("get_Transform"):call("get_Position") - mp):length()
+                local bd = gc:call("get_SDC"):call("getStructureData(System.Type)", sdk.typeof(T_BASE_DATA))
+                if d > (any and 5 or gim.HALF_NEAR) or bd:get_field("_IsDone") ~= false or bd:get_field("_IsLock") ~= false then return end
+                local kind, parts = gim.half_kind(body)
+                if kind then out[#out + 1] = { id = id, gc = gc, dist = d, kind = kind, parts = parts, flow = flow, name = body:call("get_Name") } end
+            end)
+        end
+    end
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    return out
+end
+gim.half_tick = function()
+    local t = now()
+    if t < (gim.half_t or 0) then return end
+    gim.half_t = t + 2
+    local st = session.status
+    if next(gim.used) == nil or me.go == nil or not world_shared() or not cfg.gimmick_sync or not (st and st.is_host) then return end
+    if (ext.settled and not ext.settled()) or in_cutscene() or ext.player_busy() or ext.scene_chain() then return end
+    for pid, p in pairs(peers) do
+        if pid ~= LOOPBACK_ID and (p.flags or 0) & FLAG_CUTSCENE ~= 0 then return end
+    end
+    for _, e in ipairs(gim.half_list(t)) do
+        if not gim.half_tried[e.id] then
+            gim.half_tried[e.id] = true
+            ext.dbg("gimmick %s %s: used, never done, flow %d stands at %s (%s; %s)", e.id:sub(1, 8), tostring(e.name),
+                e.flow, tostring(ext.steps.cur[e.flow]), e.kind, e.parts)
+            if e.kind == "door" then
+                say("a door stayed half open: finishing it")
+                ext.unlock_gimmick(e.gc)
+            else
+                say("something here was used and didn't finish. Stuck? Insert > Fix > \"We opened it and it didn't open\"")
+            end
+            return
+        end
+    end
+end
+gim.half_by_hand = function()
+    local e = gim.half_list(now(), true)[1]
+    if e == nil then say("nothing half done within 5 m: stand right at it") return end
+    ext.dbg("gimmick %s %s: finished by hand (%s)", e.id:sub(1, 8), tostring(e.name), e.parts)
+    ext.unlock_gimmick(e.gc)
+end
+ext.half_by_hand = gim.half_by_hand
+
 gim.gui_tick = function()
     pcall(gim.repair_tick)
+    ext.try("half-done gimmick error", gim.half_tick) -- (mod70)
     pcall(gim.recheck_absent)
     if #gim.queue == 0 or not world_shared() then return end
     if ext.settled and not ext.settled() then return end -- (see the story's wait)
@@ -6329,12 +6431,13 @@ gimmick_reset = function()
     -- (mod68) the same world, our player only read again (another folder, a view switch): what the partner did and
     -- waits here was thrown away
     local keep = me.redetect_same and not ext.unloading
-        and { "queue", "absent", "absent_trig", "sig", "shape", "prog", "back", "theirs", "took", "applied_at", "out" } or {}
+        and { "queue", "absent", "absent_trig", "sig", "shape", "prog", "back", "theirs", "took", "applied_at", "out", "used", "half_tried" } or {}
     for i, k in ipairs(keep) do keep[i] = { k, gim[k] } end
     gim.sig, gim.sent_at, gim.applied_at, gim.contexts, gim.cursor, gim.out, gim.hold = {}, {}, {}, nil, 1, {}, {}
     gim.caught = {}
     gim.shape, gim.prog, gim.back, gim.theirs, gim.took, gim.moved_t, gim.absent_at = {}, {}, {}, {}, {}, nil, nil
     gim.absent, gim.absent_trig, gim.absent_t = {}, {}, nil
+    gim.used, gim.half_tried = {}, {}
     gim.queue, gim.triggers, gim.trig_sent = {}, { by_addr = {}, by_key = {}, t = 0, chapter = "", forced = 0 }, {}
     gim.ids, gim.by_id = {}, {}
     gim.full_pending, gim.full_done_for, gim.full_synced, gim.full_queues, gim.flags_sent = nil, nil, {}, {}, { -1, -1 }
@@ -6616,6 +6719,29 @@ end
 -- in steps missing from a jump, and moves a flow on that stands still although all it had last time is there.
 local steps = { own = {}, q = {}, cur = {}, at = {}, trace = {}, healed = {}, last_t = 0, cur_t = 0, FILE = "re9coop_story_paths.json" }
 story.steps = steps
+ext.steps = steps
+-- (mod70) A half-done gimmick has just been finished: our game now takes the steps it owed (200, 250), after the last
+-- one (300). They were held back as late, each turned into 300, and what they do (the door's opening) never ran.
+-- For 5 s they go through, here only (not sent); then each flow goes back to the furthest it had been.
+steps.replay_start = function() steps.replay = { till = now() + 5, top = {} } end
+steps.replay_step = function(hash, stay)
+    local r = steps.replay
+    if r == nil or now() >= r.till then return false end
+    r.top[hash] = math.max(r.top[hash] or stay, stay)
+    return true
+end
+steps.replay_end = function(lf)
+    local r = steps.replay
+    if r == nil or now() < r.till then return end
+    steps.replay = nil
+    for hash, top in pairs(r.top) do
+        local ok, cur = pcall(lf.call, lf, "getProgressiveNumber", hash)
+        if ok and type(cur) == "number" and cur < top then
+            ext.dbg("story: flow %d back on from %d to %d", hash, cur, top)
+            steps.push(hash, top)
+        end
+    end
+end
 steps.load = function()
     if steps.paths == nil then
         local ok, d = pcall(function() return json.load_string(fs.read(steps.FILE)) end)
@@ -6626,6 +6752,7 @@ end
 steps.reset = function()
     steps.q, steps.cur, steps.at, steps.trace, steps.healed, steps.seen = {}, {}, {}, {}, {}, nil
     steps.last_t, steps.cur_t, steps.passed, steps.own = now(), 0, {}, {}
+    steps.replay = nil
 end
 -- (mod55) Our game takes, later, a step the partner's had taken and that was applied here: the flow had gone on,
 -- and it went back (2000 -> 1550, a frame after each step applied), was pushed on again, and so round and round,
@@ -6819,6 +6946,7 @@ steps.tick = function(t)
         steps.dirty, steps.save_t = nil, t + 30
         pcall(fs.write, steps.FILE, json.dump_string(steps.load()))
     end
+    steps.replay_end(lf) -- (mod70)
     if (ext.settled and not ext.settled()) or ext.story_hold() or ext.scene_starting() then return end
     if st and st.is_host and not ext.player_busy() and t >= (steps.heal_t or 0) then
         steps.heal_t = t + 1
@@ -6854,13 +6982,21 @@ ext.story_force = function() ext.later(steps.force) end
 sdk.hook(M_SET_PROGRESS, function(args)
     -- (mod49) every story step in the log, alone too: what the game did before and after a scene that froze us
     if me.go and now() - (me.loaded_at or 0) > 5 then
-        pcall(function() ext.dbg("story step: flow %d -> %d", sdk.to_int64(args[3]) & 0xFFFFFFFF, int32(sdk.to_int64(args[4]))) end)
+        pcall(function()
+            local h, v = sdk.to_int64(args[3]) & 0xFFFFFFFF, int32(sdk.to_int64(args[4]))
+            local x = story.expect[h]
+            ext.dbg("story step: flow %d -> %d%s", h, v, x and x.v == v and " (partner's)" or "")
+        end)
     end
     local hash = sdk.to_int64(args[3]) & 0xFFFFFFFF
     local value = int32(sdk.to_int64(args[4]))
     local ex = story.expect[hash]
     if me.go and me.chapter ~= "" and cfg.story_sync and not (ex and ex.v == value) then -- (mod55)
         local okl, stay = pcall(steps.late, hash, value)
+        if okl and stay and steps.replay_step(hash, stay) then -- (mod70)
+            ext.dbg("story: flow %d takes the %d it owed (it was at %d)", hash, value, stay)
+            return
+        end
         if okl and stay then
             args[4] = sdk.to_ptr(stay)
             ext.dbg("story: flow %d stays at %d (our game's late %d, the partner had done it)", hash, stay, value)
@@ -15368,6 +15504,10 @@ local function draw_fixes(st)
         say("your controls: input locks let go")
     end
     hint("I can't move, but the menu opens.")
+    if me.go and st.state == "in_lobby" and big("We opened it and it didn't open (door, elevator)") then -- (mod70)
+        ext.later(function() ext.try("half-done gimmick error", ext.half_by_hand) end)
+    end
+    hint("Stand right at it. A door does this by itself after about 25 s.")
     if big("Fix black screen") and ext.black_fix and not wait() then ext.black_fix() end -- (mod45)
     hint("I hear the game but see nothing.")
     if me.go and big("My flashlight doesn't turn on") then ext.later(function() ext.torch_fix("by hand") end) end -- (mod63)
