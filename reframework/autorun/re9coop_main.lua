@@ -16,7 +16,7 @@
 -- * Enemies: each one is run by the player it's closest to; the other game spawns a copy, switches
 --   its AI off and poses it from the runner's data; damage dealt to a copy goes to the runner.
 
-local VERSION = "0.17.2-mod70" -- modified build: see README (bump on every change so both players can tell)
+local VERSION = "0.17.2-mod73" -- modified build: see README (bump on every change so both players can tell)
 local PROTO = 22
 local CONFIG_FILE = "re9coop_config.json"
 local TAG = "[re9coop] "
@@ -5746,6 +5746,7 @@ local function apply_gimmick(data, guest, opts)
         if tag == T_BOOL then want[tname][fname] = v ~= 0 else want[tname][fname] = v end
     end
     for k in pairs(LOCAL_GIMMICK_STRUCTS) do if want[k] then return end end
+    if want[T_BASE_DATA] and want[T_BASE_DATA]._IsDone == true and gim.opening(id) then return "held" end -- (mod72)
     gimmick_contexts(now())
     local gc = gim.by_id[id]
     -- (mod12) not loaded here (the partner is in another area): kept and applied when it loads. It was
@@ -6288,8 +6289,7 @@ end
 -- (mod70) Used, but never finished. A door one player opened moved the story on in both games (100 -> 200 -> 250)
 -- and then stood still in both, used and not done: closed for good (the elevator door Gm21_003 in Chap4_1020,
 -- 2026-12-26). Such a gimmick: used, not done, not locked, a story flow stepped around that moment and has stood
--- still for 25 s since. A door is finished by itself (host, once each); anything else may be a puzzle that
--- waits for something, so it's only said, and the menu's button does it.
+-- still for 25 s since. It's said and logged (host, once each); the menu's button marks it done.
 gim.HALF_WAIT, gim.HALF_NEAR = 25, 12
 gim.half_flow = function(used_t, t) -- a flow that stepped as it was used and stopped there
     for hash, a in pairs(ext.steps.at) do
@@ -6318,6 +6318,85 @@ gim.half_kind = function(body)
         ch = ch:call("get_Next")
     end
     return kind, table.concat(names, " ")
+end
+-- (mod72) Our own game (the host's) is opening it right now: used less than 60 s ago, not done, and our own game stepped
+-- a story flow around then. The partner's game, with the same door done already in its world, went
+-- 250 -> 300 at once and sent it: the door shut 9 s after it had opened here (Gm21_003, 2026-12-26). Its "done" and
+-- its further steps on that flow wait those 60 s, and (mod73) for as long as any of us is within 8 m of it, 10
+-- minutes at most: what we opened stays open until we're through. hash: that flow; id: that gimmick.
+gim.OPENING, gim.OPENING_NEAR, gim.OPENING_MAX = 60, 8, 600
+gim.anyone_near = function(id)
+    local ok, near = pcall(function()
+        local c = gim.by_id[id]:call("get_BodyGameObject"):call("get_Transform"):call("get_Position")
+        if me.go and (me.go:call("get_Transform"):call("get_Position") - c):length() < gim.OPENING_NEAR then return true end
+        for pid, p in pairs(peers) do
+            local s = p.snaps and p.snaps[#p.snaps]
+            if pid ~= LOOPBACK_ID and s and p.chapter == me.chapter and now() - (p.last or 0) < 5
+                and (s.pos - c):length() < gim.OPENING_NEAR then return true end
+        end
+        return false
+    end)
+    return ok and near
+end
+gim.opening = function(id, hash)
+    local st, t = session.status, now()
+    if not (st and st.is_host) then return false end
+    for gid, used_t in pairs(gim.used) do
+        if (id == nil or gid == id) and t - used_t < gim.OPENING_MAX and (t - used_t < gim.OPENING or gim.anyone_near(gid)) then
+            for h, at in pairs(ext.steps.own_t or {}) do
+                if (hash == nil or h == hash) and at > used_t - 20 and at < used_t + 30 then return true end
+            end
+        end
+    end
+    return false
+end
+-- (mod71) for the log: a gimmick's parts, their plain fields and what they can do (only reads)
+gim.dump = function(gc)
+    local function plain(o)
+        local t, td = {}, o:get_type_definition()
+        for _ = 1, 4 do
+            if td == nil or not td:get_full_name():find("^app%.") then break end
+            for _, f in ipairs(td:get_fields()) do
+                if not f:is_static() and #t < 60 then
+                    local ok, v = pcall(o.get_field, o, f:get_name())
+                    if ok and (type(v) == "number" or type(v) == "boolean" or type(v) == "string") then t[#t + 1] = f:get_name() .. "=" .. tostring(v) end
+                end
+            end
+            td = td:get_parent_type()
+        end
+        return table.concat(t, " ")
+    end
+    pcall(function()
+        local id = context_id(gc)
+        ext.dbg("dump %s", tostring(id))
+        local list = gc:call("get_SDC"):get_field("_Structures")
+        for i = 0, (list and list:call("get_Count") or 0) - 1 do
+            local x = list:call("get_Item", i)
+            if x then ext.dbg("dump data %s: %s", x:get_type_definition():get_full_name(), plain(x)) end
+        end
+        local function scan(go)
+            local okc, comps = pcall(function() return go:call("get_Components"):get_elements() end)
+            for _, c in ipairs(okc and comps or {}) do
+                local td = c:get_type_definition()
+                local tn = td:get_full_name()
+                if tn:find("^app%.") then
+                    local m = {}
+                    if tn:find("^app%.Gm") then
+                        for _, x in ipairs(td:get_methods()) do if #m < 60 then m[#m + 1] = x:get_name() end end
+                    end
+                    ext.dbg("dump part %s on %s: %s | %s", tn, tostring(go:call("get_Name")), plain(c), table.concat(m, " "))
+                end
+            end
+        end
+        local body = gc:call("get_BodyGameObject")
+        scan(body)
+        local ch = body:call("get_Transform"):call("get_Child")
+        for _ = 1, 20 do
+            if ch == nil then break end
+            scan(ch:call("get_GameObject"))
+            ch = ch:call("get_Next")
+        end
+    end)
 end
 -- the half-done ones near us, nearest first. any: without the story's sign (the menu's button)
 gim.half_list = function(t, any)
@@ -6352,17 +6431,21 @@ gim.half_tick = function()
     for pid, p in pairs(peers) do
         if pid ~= LOOPBACK_ID and (p.flags or 0) & FLAG_CUTSCENE ~= 0 then return end
     end
+    for id in pairs(gim.used) do -- (mod73) what it looks like open, once, in the log
+        if gim.half_tried[id] == nil and gim.opening(id) then
+            gim.half_tried[id] = false
+            gim.dump(gim.by_id[id])
+        end
+    end
     for _, e in ipairs(gim.half_list(t)) do
-        if not gim.half_tried[e.id] then
+        if not gim.half_tried[e.id] and not gim.opening(e.id) then
             gim.half_tried[e.id] = true
             ext.dbg("gimmick %s %s: used, never done, flow %d stands at %s (%s; %s)", e.id:sub(1, 8), tostring(e.name),
                 e.flow, tostring(ext.steps.cur[e.flow]), e.kind, e.parts)
-            if e.kind == "door" then
-                say("a door stayed half open: finishing it")
-                ext.unlock_gimmick(e.gc)
-            else
-                say("something here was used and didn't finish. Stuck? Insert > Fix > \"We opened it and it didn't open\"")
-            end
+            -- (mod71) not finished by itself any more: marked done, Gm21_003 stayed shut, after a load too, and the
+            -- game autosaved it that way (2026-12-26). What it's made of goes to the log instead.
+            gim.dump(e.gc)
+            say("something here was used and didn't finish. Don't save: if it stays shut, load the save from before it")
             return
         end
     end
@@ -6373,7 +6456,7 @@ gim.half_by_hand = function()
     ext.dbg("gimmick %s %s: finished by hand (%s)", e.id:sub(1, 8), tostring(e.name), e.parts)
     ext.unlock_gimmick(e.gc)
 end
-ext.half_by_hand = gim.half_by_hand
+ext.half_by_hand, ext.gim_dump = gim.half_by_hand, gim.dump
 
 gim.gui_tick = function()
     pcall(gim.repair_tick)
@@ -6752,7 +6835,7 @@ end
 steps.reset = function()
     steps.q, steps.cur, steps.at, steps.trace, steps.healed, steps.seen = {}, {}, {}, {}, {}, nil
     steps.last_t, steps.cur_t, steps.passed, steps.own = now(), 0, {}, {}
-    steps.replay = nil
+    steps.replay, steps.own_t, steps.held = nil, {}, {}
 end
 -- (mod55) Our game takes, later, a step the partner's had taken and that was applied here: the flow had gone on,
 -- and it went back (2000 -> 1550, a frame after each step applied), was pushed on again, and so round and round,
@@ -6815,6 +6898,10 @@ steps.note = function(hash, value, natural)
         end
     end
     ext.step_t = t -- (mod62) see foes.story_away
+    if natural then -- (mod72) see gim.opening
+        steps.own_t = steps.own_t or {}
+        steps.own_t[hash] = t
+    end
     -- (mod62) how far our own game has come by itself: from its own steps, or where the flow stood when the
     -- partner's first step came (or took it back)
     if natural or (a and value < a) then steps.own[hash] = value
@@ -6947,6 +7034,15 @@ steps.tick = function(t)
         pcall(fs.write, steps.FILE, json.dump_string(steps.load()))
     end
     steps.replay_end(lf) -- (mod70)
+    for hash, h in pairs(steps.held or {}) do -- (mod72)
+        if not gim.opening(nil, hash) then
+            steps.held[hash] = nil
+            if h.v > (steps.cur[hash] or 0) then
+                ext.dbg("story: flow %d: the partner's %d, held while ours opened, goes on", hash, h.v)
+                steps.push(hash, h.v)
+            end
+        end
+    end
     if (ext.settled and not ext.settled()) or ext.story_hold() or ext.scene_starting() then return end
     if st and st.is_host and not ext.player_busy() and t >= (steps.heal_t or 0) then
         steps.heal_t = t + 1
@@ -7045,6 +7141,15 @@ local function apply_story(data, from)
         and now() - (story.own_at[hash] or -100) < 10 then
         story.stats.crossed = (story.stats.crossed or 0) + 1
         say("story: kept your step %d on a flow (the host's %d crossed it)", cur, value)
+        return
+    end
+    if not from_owner and ok and type(cur) == "number" and value > cur and not ext.story_manual and gim.opening(nil, hash) then -- (mod72)
+        steps.held = steps.held or {}
+        local h = steps.held[hash]
+        if h == nil or value > h.v then
+            steps.held[hash] = { v = value }
+            ext.dbg("story: flow %d: the partner's %d waits, our own game is opening something (at %d)", hash, value, cur)
+        end
         return
     end
     steps.push(hash, value, ok and type(cur) == "number" and cur > value) -- (mod54) one at a time
@@ -15507,7 +15612,7 @@ local function draw_fixes(st)
     if me.go and st.state == "in_lobby" and big("We opened it and it didn't open (door, elevator)") then -- (mod70)
         ext.later(function() ext.try("half-done gimmick error", ext.half_by_hand) end)
     end
-    hint("Stand right at it. A door does this by itself after about 25 s.")
+    hint("Stand right at it. It may stay shut: then load the save from before it.")
     if big("Fix black screen") and ext.black_fix and not wait() then ext.black_fix() end -- (mod45)
     hint("I hear the game but see nothing.")
     if me.go and big("My flashlight doesn't turn on") then ext.later(function() ext.torch_fix("by hand") end) end -- (mod63)
@@ -15585,6 +15690,7 @@ local function draw_fixes(st)
                     ext.later(function()
                         local ok, l = pcall(ext.near_gimmicks)
                         ext.near_list = ok and l or {}
+                        for i = 1, math.min(3, #ext.near_list) do ext.gim_dump(ext.near_list[i].gc) end -- (mod71)
                         for _, e in ipairs(ext.near_list) do
                             log.info(TAG .. string.format("near: %.1f m %s %s %s%s %s", e.dist, tostring(e.id), tostring(e.kind), tostring(e.name),
                                 e.door and " DOOR" or "", table.concat(e.fields, " ")))
